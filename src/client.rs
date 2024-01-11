@@ -1,13 +1,11 @@
-use std::fmt;
+use std::{fmt, mem};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::ops::DerefMut;
 
 use crate::client::repliestypes::Replies;
-use crate::client::ringbuffer::RingBuffer;
 
 mod repliestypes;
-mod ringbuffer;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -74,7 +72,7 @@ pub struct Channel {
 
 pub struct Client {
     stream: Option<TcpStream>,
-    buffer: RingBuffer<u8>,
+    buffer: Vec<u8>,
     connected: bool,
     user_info: UserInfo,
     return_lines: Vec<String>,
@@ -96,7 +94,7 @@ impl Client {
     pub fn new(user_info: UserInfo) -> Self {
         Client {
             stream: None,
-            buffer: RingBuffer::new(1024 * 8), //8kb
+            buffer: Vec::new(),
             connected: false,
             user_info,
             return_lines: Vec::new(),
@@ -149,13 +147,15 @@ impl Client {
     }
 
     pub fn poll(&mut self) -> Vec<String> {
+        let mut read_buf: [u8; 512] = [0; 512];
         let mut new_data = false;
         if let Some(ref mut stream) = self.stream {
-            match stream.read_vectored(self.buffer.slices().deref_mut()) {
+            let x = stream.read(&mut read_buf);
+            match x {
                 Ok(n) => {
                     if n > 0 {
-                        self.buffer.wrote(n);
                         new_data = true;
+                        self.buffer.extend_from_slice(&read_buf[0..n]);
                     }
                 }
                 Err(e) => {
@@ -168,18 +168,17 @@ impl Client {
         }
 
         if new_data {
-            self.try_read_server_data();
+            self.split_messages_from_server();
         }
 
         std::mem::take(&mut self.return_lines)
     }
 
-    fn try_read_server_data(&mut self) {
-        while let Some(up_to) = self.buffer.find_first(&[13u8, 10u8]) {
-            if let Some(message_bytes) = self.buffer.consume(up_to) {
-                self.buffer.discard(2); // Discard the line break
-                self.try_parse_server_data(String::from_utf8_lossy(&message_bytes).to_string());
-            }
+    fn split_messages_from_server(&mut self) {
+        while let Some(up_to) = self.buffer.windows(2).position(|slice| slice == [13u8, 10u8]) {
+            let remaining = self.buffer.split_off(up_to + 2);
+            let message_bytes = mem::replace(&mut self.buffer, remaining);
+            self.try_parse_server_data(String::from_utf8_lossy(&message_bytes).trim_end().to_string());
         }
     }
 
