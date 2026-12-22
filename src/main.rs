@@ -1,4 +1,4 @@
-use crate::client::{Client, UserInfo};
+use crate::client::{Client, Log, UserInfo};
 use crate::config::Config;
 use crossterm::cursor::MoveTo;
 use crossterm::{terminal, QueueableCommand};
@@ -46,6 +46,14 @@ pub fn main() -> Result<(), usize> {
         }
     };
     let mut client = Client::new(user_info, user.nicknames[1..].to_vec());
+    let log = Config::log_file_path().map_err(|e| e.to_string());
+    match log.and_then(|path| Log::open(&path).map_err(|e| format!("{}: {e}", path.display()))) {
+        Ok(log) => client.set_log(log),
+        Err(e) => {
+            eprintln!("Failed to open the log: {e}");
+            return Err(1);
+        }
+    }
     for server in config.servers.iter().flatten() {
         if let Some(auth) = &server.auth {
             if let Err(e) = client.add_auth(&server.address, auth.clone()) {

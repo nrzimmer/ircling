@@ -31,3 +31,22 @@ Add the server to `~/.config/crust`, next to `user`. The `address` must be the h
 
 Channels are joined only after the login ends. The passwords are stored as plain text, in a file that only
 your user can read.
+
+## Log
+
+All the traffic with the servers goes to the SQLite database `~/.local/share/crust/log.db`, including what is
+never shown, such as `PING` and malformed lines. Nothing is ever deleted.
+
+- `connections` has one row for each connection.
+- `lines` has one row for each line, received (`direction` is `in`) or sent (`out`), both as it was (`line`) and
+  parsed (`nick`, `command`, `params`...). When the text is not valid UTF-8, `raw` has the original bytes.
+
+Passwords you send to the server or to services such as NickServ and Q are replaced with `***`.
+
+```sql
+-- Conversation in a channel, with the local time
+SELECT datetime(at / 1000, 'unixepoch', 'localtime') AS time, nick, params ->> 1 AS message
+FROM lines
+WHERE command = 'PRIVMSG' AND params ->> 0 = '#channel'
+ORDER BY id;
+```

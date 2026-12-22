@@ -15,12 +15,16 @@ use rustls::ClientConfig;
 
 use stream::Stream;
 
+use log::Line;
+
 pub use auth::{Auth, AuthMethod};
+pub use log::Log;
 pub use message::{ServerMessage, Source};
 pub use repliestypes::Replies;
 pub use state::{Channel, Member, ServerFeatures};
 
 mod auth;
+mod log;
 mod message;
 mod repliestypes;
 mod state;
@@ -113,6 +117,10 @@ pub enum Event {
     AuthFailed {
         reason: String,
     },
+    /// The traffic is not being recorded. Reported once, until it works again.
+    LogFailed {
+        reason: String,
+    },
     /// The connection ended or could not be made.
     Disconnected {
         reason: String,
@@ -133,6 +141,7 @@ impl fmt::Display for Event {
             Event::Registered { nick } => write!(f, "Connected as {nick}"),
             Event::Authenticated { account } => write!(f, "Logged in as {account}"),
             Event::AuthFailed { reason } => write!(f, "Login failed: {}", message::strip_formatting(reason)),
+            Event::LogFailed { reason } => write!(f, "Failed to write the log: {reason}"),
             Event::Disconnected { reason } => write!(f, "Disconnected: {}", message::strip_formatting(reason)),
             Event::Message { message, .. } => message.fmt(f),
         }
@@ -143,6 +152,8 @@ struct Link {
     stream: Stream,
     input: Vec<u8>,
     output: Vec<u8>,
+    /// Lines put in `output` and not yet in the log
+    sent: Vec<String>,
     last_received: Instant,
     ping_sent: Option<Instant>,
     quit_sent: Option<Instant>,
@@ -155,6 +166,7 @@ impl Link {
             stream,
             input: Vec::new(),
             output: Vec::new(),
+            sent: Vec::new(),
             last_received: Instant::now(),
             ping_sent: None,
             quit_sent: None,
@@ -164,6 +176,7 @@ impl Link {
     fn push_line(&mut self, line: &str) {
         self.output.extend_from_slice(line.as_bytes());
         self.output.extend_from_slice(b"\r\n");
+        self.sent.push(line.to_string());
     }
 
     /// Writes as much as the socket takes.
@@ -186,7 +199,7 @@ impl Link {
     }
 
     /// Reads what is available. The lines are valid even when there is a reason to disconnect.
-    fn read_lines(&mut self) -> (Vec<String>, Option<String>) {
+    fn read_lines(&mut self) -> (Vec<Line>, Option<String>) {
         let mut chunk = [0u8; 4096];
         let mut lines = Vec::new();
         // Limited, so that a fast server can't hold the caller here
@@ -199,12 +212,12 @@ impl Link {
                     self.input.extend_from_slice(&chunk[..n]);
                     // The standard says \r\n, but some servers send only \n
                     while let Some(end) = self.input.iter().position(|b| *b == b'\n') {
-                        let line: Vec<u8> = self.input.drain(..=end).collect();
-                        let line = decode(&line);
-                        let line = line.trim_end_matches(['\r', '\n']);
-                        if !line.is_empty() {
-                            lines.push(line.to_string());
+                        let mut bytes: Vec<u8> = self.input.drain(..=end).collect();
+                        bytes.pop();
+                        if bytes.last() == Some(&b'\r') {
+                            bytes.pop();
                         }
+                        lines.push(Line { bytes, complete: true });
                     }
                     if self.input.len() > MAX_PENDING_INPUT {
                         return (lines, Some("Line too long received from the server".to_string()));
@@ -260,8 +273,11 @@ pub struct Client {
     tls_config: Option<Arc<ClientConfig>>,
     /// Accounts by host name
     auths: BTreeMap<String, Auth>,
+    log: Option<Log>,
+    log_failing: bool,
 
     // Everything below belongs to the current connection
+    server: (String, u16),
     nick: String,
     /// `user@host` as others see us, known after the first JOIN
     user_host: Option<String>,
@@ -290,6 +306,9 @@ impl Client {
             password: None,
             tls_config: None,
             auths: BTreeMap::new(),
+            log: None,
+            log_failing: false,
+            server: Default::default(),
             user_host: None,
             nick_attempts: 0,
             registered: false,
@@ -317,6 +336,11 @@ impl Client {
         self.tls_config = config;
     }
 
+    /// Records all the traffic from now on, except for passwords.
+    pub fn set_log(&mut self, log: Log) {
+        self.log = Some(log);
+    }
+
     /// Logs in automatically whenever we connect to `host`.
     pub fn add_auth(&mut self, host: &str, auth: Auth) -> Result {
         check_word(&auth.account)?;
@@ -332,7 +356,7 @@ impl Client {
     /// [`Event::Disconnected`].
     pub fn connect(&mut self, host: &str, port: u16) -> Result {
         let addr = (host.to_string(), port);
-        self.start_connecting(host, move || Stream::open(addr))
+        self.start_connecting(host, port, move || Stream::open(addr))
     }
 
     /// Like [`Client::connect`], but with TLS. Fails if the certificate is not valid for `host`.
@@ -340,14 +364,15 @@ impl Client {
         let name = ServerName::try_from(host.to_string()).map_err(|_| ClientError::InvalidParameter(host.to_string()))?;
         let addr = (host.to_string(), port);
         let config = self.tls_config.clone();
-        self.start_connecting(host, move || Stream::open_tls(addr, name, config))
+        self.start_connecting(host, port, move || Stream::open_tls(addr, name, config))
     }
 
-    fn start_connecting(&mut self, host: &str, open: impl FnOnce() -> io::Result<Stream> + Send + 'static) -> Result {
+    fn start_connecting(&mut self, host: &str, port: u16, open: impl FnOnce() -> io::Result<Stream> + Send + 'static) -> Result {
         if !matches!(self.connection, Connection::Disconnected) {
             return Err(ClientError::AlreadyConnected);
         }
         self.nick = self.user_info.nick.clone();
+        self.server = (host.to_string(), port);
         self.auth = self.auths.get(&host.to_ascii_lowercase()).cloned();
         self.user_host = None;
         self.nick_attempts = 0;
@@ -402,8 +427,16 @@ impl Client {
         if let Connection::Open(link) = &mut self.connection {
             let (lines, reason) = link.read_lines();
             end = reason.or_else(|| link.check_timeouts());
+            // Before anything else, so that it has even what we ignore or can't handle
+            if !lines.is_empty() {
+                self.write_log(|log| log.received(&lines));
+            }
             for line in lines {
-                self.handle(ServerMessage::parse(&line));
+                let line = decode(&line.bytes);
+                let line = line.trim_end_matches('\r');
+                if !line.is_empty() {
+                    self.handle(ServerMessage::parse(line));
+                }
             }
         }
 
@@ -411,6 +444,7 @@ impl Client {
             self.finish_login(Err("No answer".to_string()));
         }
         self.release_queue();
+        self.log_sent();
         if let (None, Connection::Open(link)) = (&end, &mut self.connection) {
             end = link.flush().err().map(|e| e.to_string());
         }
@@ -419,6 +453,18 @@ impl Client {
         }
 
         std::mem::take(&mut self.events)
+    }
+
+    fn write_log(&mut self, write: impl FnOnce(&mut Log) -> rusqlite::Result<()>) {
+        let Some(log) = &mut self.log else { return };
+        match write(log) {
+            Ok(()) => self.log_failing = false,
+            Err(e) => {
+                if !std::mem::replace(&mut self.log_failing, true) {
+                    self.events.push(Event::LogFailed { reason: e.to_string() });
+                }
+            }
+        }
     }
 
     fn finish_connecting(&mut self) {
@@ -445,19 +491,45 @@ impl Client {
                 }
                 link.push_line(&format!("NICK {}", self.nick));
                 link.push_line(&format!("USER {} 0 * :{}", self.user_info.user, self.user_info.name));
+                let tls = link.stream.is_tls();
                 self.connection = Connection::Open(link);
+                let (host, port) = self.server.clone();
+                self.write_log(|log| log.connected(&host, port, tls));
             }
             Err(e) => self.disconnected(e.to_string()),
         }
     }
 
     fn disconnected(&mut self, reason: String) {
+        self.log_end(&reason);
         self.connection = Connection::Disconnected;
         self.registered = false;
         self.login = None;
         self.channels.clear();
         self.queue.clear();
         self.events.push(Event::Disconnected { reason });
+    }
+
+    fn log_sent(&mut self) {
+        if let Connection::Open(link) = &mut self.connection {
+            let lines = std::mem::take(&mut link.sent);
+            if !lines.is_empty() {
+                let nick = self.nick.clone();
+                self.write_log(|log| log.sent(&nick, &lines));
+            }
+        }
+    }
+
+    /// Records the end of the connection and what was received of an unfinished line.
+    fn log_end(&mut self, reason: &str) {
+        self.log_sent();
+        if let Connection::Open(link) = &mut self.connection {
+            let bytes = std::mem::take(&mut link.input);
+            if !bytes.is_empty() {
+                self.write_log(|log| log.received(&[Line { bytes, complete: false }]));
+            }
+            self.write_log(|log| log.disconnected(reason));
+        }
     }
 
     // Sending
@@ -948,6 +1020,7 @@ impl Drop for Client {
         if let Connection::Open(link) = &mut self.connection {
             let _ = link.flush();
         }
+        self.log_end("Client closed");
     }
 }
 

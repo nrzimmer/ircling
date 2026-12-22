@@ -47,14 +47,19 @@ fn new_client(alternatives: &[&str]) -> Client {
     Client::new(info, alternatives.iter().map(|s| s.to_string()).collect())
 }
 
-fn connect(client: &mut Client) -> Server {
+/// Connects without expecting anything.
+fn accept(client: &mut Client) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     client.connect("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
     let (stream, _) = listener.accept().unwrap();
     stream.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
-    let mut server = Server {
+    Server {
         reader: BufReader::new(Box::new(stream)),
-    };
+    }
+}
+
+fn connect(client: &mut Client) -> Server {
+    let mut server = accept(client);
     server.expect(client, "NICK me");
     server.expect(client, "USER user 0 * :Real Name");
     server
@@ -202,7 +207,8 @@ fn reports_the_end_of_the_connection() {
 
 #[test]
 fn reports_a_refused_connection() {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Not a port that was just released, since another test may get it
+    let port = 1;
     let mut client = new_client(&[]);
     client.connect("127.0.0.1", port).unwrap();
     assert_eq!(client.connect("127.0.0.1", port), Err(ClientError::AlreadyConnected));
@@ -547,4 +553,105 @@ fn real_sasl() {
     client.connect_tls("localhost", port).unwrap();
     let events = poll_until(&mut client, |c, _| c.is_registered());
     assert!(events.iter().any(|e| matches!(e, Event::AuthFailed { .. })), "{events:#?}");
+}
+
+fn temp_folder(name: &str) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("crust-test-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+#[test]
+fn logs_all_the_traffic() {
+    let folder = temp_folder("log");
+    let path = folder.join("log.db");
+    let mut client = new_client(&[]);
+    client.set_log(Log::open(&path).unwrap());
+    client.set_password(Some("secret".into())).unwrap();
+    let mut server = accept(&mut client);
+    server.expect(&mut client, "PASS :secret");
+    server.expect(&mut client, "NICK me");
+    server.expect(&mut client, "USER user 0 * :Real Name");
+    client.set_password(None).unwrap();
+    server.send("PING :1\n\n:srv CAP * LS :x\n:broken\n:srv 001 me :Welcome\n:a!u@h PRIVMSG me :hi\nunfinished");
+    server.expect(&mut client, "PONG :1");
+    client.send_message("friend", "hello").unwrap();
+    client.send_message("NickServ", "IDENTIFY secret").unwrap();
+    server.expect(&mut client, "PRIVMSG friend :hello");
+    server.expect(&mut client, "PRIVMSG NickServ :IDENTIFY secret");
+    drop(server);
+    poll_until(&mut client, |c, _| !c.is_connected());
+
+    // The same file again, now closed by us
+    let mut server = connect(&mut client);
+    server.send("NOTICE * :again\n");
+    poll_until(&mut client, |_, events| events.iter().any(|e| e.to_string().contains("again")));
+    drop(client);
+
+    // Opening an existing log keeps what it has
+    drop(Log::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut query = db
+        .prepare("SELECT connection_id, line, complete FROM lines WHERE direction = 'in' ORDER BY id")
+        .unwrap();
+    let rows: Vec<(i64, String, bool)> = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    let mut query = db
+        .prepare("SELECT line, nick FROM lines WHERE direction = 'out' AND connection_id = 1 ORDER BY id")
+        .unwrap();
+    let sent: Vec<(String, String)> = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    let last: String = db.query_row("SELECT line FROM lines ORDER BY id DESC LIMIT 1", [], |row| row.get(0)).unwrap();
+    let mut query = db
+        .prepare("SELECT reason FROM connections WHERE disconnected_at >= connected_at ORDER BY id")
+        .unwrap();
+    let reasons: Vec<String> = query.query_map([], |row| row.get(0)).unwrap().map(|row| row.unwrap()).collect();
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    let expected = [
+        (1, "PING :1", true),
+        (1, "", true),
+        (1, ":srv CAP * LS :x", true),
+        (1, ":broken", true),
+        (1, ":srv 001 me :Welcome", true),
+        (1, ":a!u@h PRIVMSG me :hi", true),
+        (1, "unfinished", false),
+        (2, "NOTICE * :again", true),
+    ];
+    assert_eq!(rows, expected.map(|(id, line, complete)| (id, line.to_string(), complete)));
+    let expected = [
+        "PASS ***",
+        "NICK me",
+        "USER user 0 * :Real Name",
+        "PONG :1",
+        "PRIVMSG friend :hello",
+        "PRIVMSG NickServ :IDENTIFY ***",
+    ];
+    assert_eq!(sent, expected.map(|line| (line.to_string(), "me".to_string())));
+    assert_eq!(last, "QUIT");
+    assert_eq!(reasons, ["Connection closed by the server", "Client closed"]);
+}
+
+#[test]
+fn keeps_working_when_the_log_fails() {
+    let folder = temp_folder("badlog");
+    let path = folder.join("log.db");
+    let mut client = new_client(&[]);
+    client.set_log(Log::open(&path).unwrap());
+    let mut server = connect(&mut client);
+    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE lines").unwrap();
+    server.send("NOTICE * :one\n");
+    let mut events = poll_until(&mut client, |_, events| events.iter().any(|e| e.to_string().contains("one")));
+    // Having nothing to write is not a success
+    client.poll();
+    server.send("NOTICE * :two\n");
+    events.extend(poll_until(&mut client, |_, events| events.iter().any(|e| e.to_string().contains("two"))));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::LogFailed { .. })).count(), 1);
+    std::fs::remove_dir_all(&folder).unwrap();
 }

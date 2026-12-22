@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
@@ -118,6 +119,20 @@ impl Config {
         Ok(None)
     }
 
+    /// The file with all the traffic, created if needed so that only the user can read it.
+    pub fn log_file_path() -> io::Result<PathBuf> {
+        let data = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            Some(path) => path,
+            None => PathBuf::from(std::env::var_os("HOME").ok_or(io::ErrorKind::NotFound)?).join(".local/share"),
+        };
+        let folder = data.join(app::name());
+        fs::create_dir_all(&folder)?;
+        let path = folder.join("log.db");
+        private_options().append(true).open(&path)?;
+        make_private(&path)?;
+        Ok(path)
+    }
+
     fn config_file_path() -> String {
         format!(
             "{home}/.config/{app_name}",
@@ -132,25 +147,30 @@ impl Config {
     }
 }
 
-/// Writes a file that only the user can read.
-fn write_private(path: &str, content: &[u8]) -> io::Result<()> {
+/// Creates files that only the user can read.
+fn private_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.create(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
+    options
+}
+
+/// Writes a file that only the user can read.
+fn write_private(path: &str, content: &[u8]) -> io::Result<()> {
+    let mut file = private_options().write(true).truncate(true).open(path)?;
     make_private(path)?;
     file.write_all(content)
 }
 
 #[cfg(unix)]
-fn make_private(path: &str) -> io::Result<()> {
+fn make_private(path: impl AsRef<Path>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
-fn make_private(_path: &str) -> io::Result<()> {
+fn make_private(_path: impl AsRef<Path>) -> io::Result<()> {
     Ok(())
 }
 
