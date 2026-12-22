@@ -12,12 +12,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crust_irc::{Client, ClientError, Event as IrcEvent, ServerFeatures, UserInfo};
 use crust_proto::{
-    Command, Connection, Conversation, ErrorCode, Event, Hello, Kind, Log, Member, Members, Message, Network, Range, Response, Status, BLOCK, VERSION,
+    lasted, Command, Connection, Conversation, ErrorCode, Event, Hello, Kind, Log, Member, Members, Message, Network, Range, Response, Status, BLOCK, VERSION,
 };
 use tokio::sync::mpsc::Sender;
 
 use crate::config::Config;
-use crate::report::{lasted, say};
+use crate::report::say;
 use crate::store::{Record, Store, Stored};
 
 /// How often the IRC connection is checked.

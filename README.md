@@ -36,9 +36,18 @@ Then open `crust-tui`:
   `/connect <network>` is enough. When the connection drops, the daemon connects again and returns to the channels.
 - F1 opens the help, with all the keys and commands.
 - `/join <channel>`, `/query <nick>`, and `/quit` to close only the interface.
-- To change the conversation, click on it, or use Alt+1 to Alt+0 (the numbers in the list), Alt+Up and Alt+Down, or
+- To change the conversation, click on it, or use Alt+1 to Alt+9 (the numbers in the list), Alt+Up and Alt+Down, or
   Ctrl+P and Ctrl+N. Alt+A goes to the next one with unread messages.
-- Page Up, Page Down and the wheel move in the log, and `/log` shows every line as it was on the network.
+- Alt+0 shows the log of the interface since it was opened: its connection to the daemon, and the parts of the log that
+  it did not have and asked for.
+- Page Up, Page Down and the wheel move in the log. Ctrl+Home and Ctrl+End go to its start and end, and Ctrl+Page Up
+  and Ctrl+Page Down to the start and end of the day on the screen, or of the previous and next days.
+- Each conversation stays where you left it: at the end, or in the same line of the log.
+- Up and Down bring back what you typed before in the conversation, even after closing the interface. It is in
+  `~/.local/state/crust-tui/history.db`, without what may have a password.
+- Tab completes nicks, yours included, and channels that start with `#`. If there are several, it shows them, and the next Tabs go
+  through them, like zsh. Shift+Tab goes back, Enter accepts and Esc undoes it.
+- `/log` shows every line as it was on the network.
 - What can be clicked is underlined when the mouse is over it.
 - A double click on a nick, in the log or in the list, opens a private conversation.
 - Shift+click opens a link in the browser. Most terminals do it by themselves, with the whole address even if it is

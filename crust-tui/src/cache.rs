@@ -53,17 +53,19 @@ impl Cache {
         Ok(cache)
     }
 
-    /// Forgets everything if it is a copy of another log.
-    pub fn use_database(&mut self, database: &str) -> Result<()> {
+    /// Forgets everything if it is a copy of another log, and tells if it was.
+    pub fn use_database(&mut self, database: &str) -> Result<bool> {
         let transaction = self.db.transaction()?;
         let current: Option<String> = transaction
             .query_row("SELECT value FROM meta WHERE key = 'database'", [], |row| row.get(0))
             .optional()?;
-        if current.as_deref() != Some(database) {
+        let is_other = current.as_deref() != Some(database);
+        if is_other {
             transaction.execute("DELETE FROM lines", [])?;
             transaction.execute("INSERT OR REPLACE INTO meta VALUES ('database', ?)", [database])?;
         }
-        transaction.commit()
+        transaction.commit()?;
+        Ok(is_other && current.is_some())
     }
 
     /// The number of the last line.
@@ -78,12 +80,12 @@ impl Cache {
         query.query_row(params![conversation, time], |row| row.get(0))
     }
 
-    /// Up to `count` lines without gaps, ending in the newest one.
-    pub fn tail(&self, conversation: u64, count: u64) -> Result<Vec<Line>> {
-        let mut query = self
-            .db
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM lines WHERE conversation = ? ORDER BY seq DESC LIMIT ?"))?;
-        let mut rows = query.query([conversation, count])?;
+    /// Up to `count` lines without gaps, ending in the newest one, or in the newest up to `until`.
+    pub fn tail(&self, conversation: u64, until: Option<u64>, count: u64) -> Result<Vec<Line>> {
+        let mut query = self.db.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM lines WHERE conversation = ? AND seq <= ? ORDER BY seq DESC LIMIT ?"
+        ))?;
+        let mut rows = query.query([conversation, until.unwrap_or(i64::MAX as u64), count])?;
         let mut lines: Vec<Line> = Vec::new();
         while let Some(row) = rows.next()? {
             let line = read(row)?;
@@ -164,8 +166,10 @@ mod tests {
         cache.insert(1, &[line(1), line(2), line(5), line(6), line(7)]).unwrap();
         cache.insert(2, &[line(1)]).unwrap();
         assert_eq!(cache.get(1, 5, 5).unwrap(), [line(5)]);
-        assert_eq!(seqs(&cache.tail(1, 10).unwrap()), [5, 6, 7]);
-        assert_eq!(seqs(&cache.tail(1, 2).unwrap()), [6, 7]);
+        assert_eq!(seqs(&cache.tail(1, None, 10).unwrap()), [5, 6, 7]);
+        assert_eq!(seqs(&cache.tail(1, None, 2).unwrap()), [6, 7]);
+        assert_eq!(seqs(&cache.tail(1, Some(6), 10).unwrap()), [5, 6]);
+        assert_eq!(seqs(&cache.tail(1, Some(2), 10).unwrap()), [1, 2]);
         assert_eq!(cache.first_since(1, 45).unwrap(), Some(5));
         cache.replace(1, 2, 5, &[line(3), line(4), line(5)]).unwrap();
         assert_eq!(seqs(&cache.get(1, 1, 9).unwrap()), [1, 3, 4, 5, 6, 7]);

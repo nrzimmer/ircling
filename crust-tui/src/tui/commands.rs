@@ -7,9 +7,9 @@
 // Youtube playlist about the project: https://www.youtube.com/watch?v=qmmQAAJzM54&list=PLpM-Dvs8t0VZ1tPn-Qqdro3p_5s1HuMyF
 // Twitch: https://www.twitch.tv/tsoding
 
-use crust_proto::{Command as Request, Kind, Network};
+use crust_proto::{passwords, Command as Request, Kind, Network};
 
-use crate::model::Model;
+use crate::model::{Model, SYSTEM};
 use crate::tui::commands::CmdErr::*;
 use crate::tui::commands::CmdOk::*;
 
@@ -161,6 +161,31 @@ pub fn try_run(model: &mut Model, prompt: &str) -> CommandResult {
     }
 }
 
+/// Whether it is to see another conversation, or the help.
+pub fn goes_elsewhere(prompt: &str) -> bool {
+    let name = prompt.strip_prefix('/').and_then(|text| text.split(' ').next());
+    let names = name.and_then(find_command).map(|command| command.names[0]);
+    names.is_some_and(|name| ["join", "query", "help"].contains(&name))
+}
+
+/// Whether it may have a password, such as one for NickServ.
+pub fn has_password(model: &Model, prompt: &str) -> bool {
+    let has = |line: &str| passwords::hide(line) != line;
+    let to = |name: &str, text: &str| has(&format!("PRIVMSG {name} :{text}"));
+    let Some(text) = prompt.strip_prefix('/') else {
+        return model.current().is_some_and(|chat| to(&chat.info.name, prompt));
+    };
+    let (name, argument) = text.split_once(' ').unwrap_or((text, ""));
+    let argument = argument.trim();
+    match find_command(name).map(|command| command.names[0]) {
+        Some("query") => argument.split_once(' ').is_some_and(|(nick, text)| to(nick, text.trim())),
+        Some("raw") => has(argument),
+        Some(_) => false,
+        // Unknown here, but may be one of another client, such as /ns
+        None => has(&format!("{} {argument}", name.to_uppercase())),
+    }
+}
+
 fn find_command(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|command| command.names.contains(&name))
 }
@@ -273,7 +298,7 @@ fn query(model: &mut Model, argument: &str) -> CommandResult {
 }
 
 fn close(model: &mut Model, _: &str) -> CommandResult {
-    let conversation = model.current().ok_or(WrongConversation)?.info.id;
+    let conversation = model.current().map(|chat| chat.info.id).filter(|id| *id != SYSTEM).ok_or(WrongConversation)?;
     model.close(conversation)?;
     Ok(Ran)
 }
@@ -318,10 +343,16 @@ const KEYS: &[(&str, &str)] = &[
     ("Click", "Go to a conversation of the list"),
     ("Double click", "On a nick, open a private conversation"),
     ("Shift+click", "Open a link in the browser"),
-    ("Alt+1 ... Alt+0", "Go to the conversation with this number"),
+    ("Alt+1 ... Alt+9", "Go to the conversation with this number"),
+    ("Alt+0", "Log of the interface and its connection to the daemon"),
     ("Alt+Up, Alt+Down", "Previous and next conversation. Also Ctrl+P and Ctrl+N"),
     ("Alt+A", "Next conversation with unread messages"),
     ("Page Up, Page Down", "Move in the log. Also the mouse wheel"),
+    ("Ctrl+Home, Ctrl+End", "First and last lines of the log"),
+    ("Ctrl+Page Up", "Start of the day on the screen. Again, of the previous one"),
+    ("Ctrl+Page Down", "End of the day on the screen. Again, of the next one"),
+    ("Up, Down", "What you typed before in this conversation"),
+    ("Tab, Shift+Tab", "Complete a nick or channel. Again, next and previous one. Esc undoes it"),
     ("Left, Right", "Move in the text. With Ctrl, by words"),
     ("Home, End", "Start and end of the text"),
     ("Ctrl+Delete", "Delete the next word"),
@@ -360,4 +391,32 @@ fn help(_: &mut Model, argument: &str) -> CommandResult {
     let name = argument.trim_start_matches('/');
     let command = find_command(name).ok_or_else(|| InvalidCommand(format!("/{name}")))?;
     Ok(Print(vec![describe(command)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::Cache;
+
+    #[test]
+    fn recognizes_passwords() {
+        let path = std::env::temp_dir().join(format!("crust-commands-{}.db", std::process::id()));
+        let model = Model::new(Cache::open(&path).unwrap(), 1, 1);
+        for (text, expected) in [
+            ("/msg NickServ identify secret", true),
+            ("/query Q@CServe.quakenet.org AUTH me secret", true),
+            ("/raw PASS secret", true),
+            ("/ns identify secret", true),
+            ("/msg friend identify me", false),
+            ("/join #c", false),
+            ("identify me", false),
+        ] {
+            assert_eq!(has_password(&model, text), expected, "{text}");
+        }
+        drop(model);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+        }
+        assert!(goes_elsewhere("/j #c") && goes_elsewhere("/msg a") && !goes_elsewhere("/me a") && !goes_elsewhere("join"));
+    }
 }

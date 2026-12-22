@@ -20,14 +20,19 @@ const MIN_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 
 pub enum Incoming {
+    /// Starting an attempt to connect
+    Connecting,
     /// Connected. Requests must carry this `connection`.
     Greeting {
         connection: u64,
         hello: Hello,
     },
     Message(Message),
+    /// The connection ended or could not be made.
     Lost {
         reason: String,
+        /// How long until the next attempt
+        retry: Duration,
     },
 }
 
@@ -51,6 +56,9 @@ impl Link {
         thread::spawn(move || {
             let mut retry = MIN_RETRY;
             for connection in 1.. {
+                if to_interface.send(Incoming::Connecting).is_err() {
+                    return;
+                }
                 let reason = match greet(&config) {
                     Ok((socket, hello)) => {
                         retry = MIN_RETRY;
@@ -64,7 +72,7 @@ impl Link {
                     }
                     Err(reason) => reason,
                 };
-                if to_interface.send(Incoming::Lost { reason }).is_err() {
+                if to_interface.send(Incoming::Lost { reason, retry }).is_err() {
                     return;
                 }
                 thread::sleep(retry);

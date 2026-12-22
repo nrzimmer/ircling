@@ -8,11 +8,13 @@ use crust_proto::files;
 
 use crate::cache::Cache;
 use crate::config::Config;
+use crate::history::History;
 use crate::link::Link;
 use crate::model::Model;
 
 mod cache;
 mod config;
+mod history;
 mod link;
 mod model;
 mod ranges;
@@ -31,7 +33,9 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let config = Config::load(&files::tui_config().map_err(|e| e.to_string())?)?;
     let cache = Cache::open(&files::tui_cache().map_err(|e| e.to_string())?.join("log.db"))?;
+    let history = History::open(&files::tui_history().map_err(|e| e.to_string())?)?;
     let model = Model::new(cache, config.days, config.page);
+    let url = config.url.clone();
     let link = Link::start(config);
 
     let (width, height) = terminal::size().map_err(|e| format!("Not in a terminal: {e}"))?;
@@ -44,7 +48,7 @@ fn run() -> Result<(), String> {
     terminal::enable_raw_mode().map_err(|e| format!("Failed to use the terminal: {e}"))?;
     let _ = stdout().execute(EnterAlternateScreen);
     let _ = stdout().execute(EnableMouseCapture);
-    let result = tui::Window::new(width, height, link, model).run();
+    let result = tui::Window::new(width, height, link, model, history, url).run();
     restore();
     result
 }

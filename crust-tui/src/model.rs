@@ -2,17 +2,21 @@
 //!
 //! It neither draws nor talks to the network: it receives messages and leaves requests in a list.
 
-use std::collections::{BTreeMap, HashMap};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crust_proto::{
-    Checksum, Command, Conversation, ErrorCode, Event, Hello, Kind, Line, Log, Members, Message, Network, Range, Request, Response, Status, BLOCK,
+    lasted, Checksum, Command, Conversation, ErrorCode, Event, Hello, Kind, Line, Log, Members, Message, Network, Range, Request, Response, Status, BLOCK,
 };
 use rusqlite::Result;
 
 use crate::cache::Cache;
 use crate::ranges::Ranges;
 
+/// The id of the log of the interface itself, in the place of a conversation. The ones of the daemon start at 1.
+pub const SYSTEM: u64 = 0;
+/// The most entries in it
+const MAX_LOG: usize = 1000;
 const DAY: i64 = 24 * 60 * 60 * 1000;
 /// Intervals in each checksum request. Each has at most one block.
 const MAX_INTERVALS: usize = 200;
@@ -33,6 +37,14 @@ enum Purpose {
     /// More lines, to see what is older
     Older {
         conversation: u64,
+        since: Instant,
+    },
+    /// Lines to show, up to a line that may not be the last one
+    Window {
+        conversation: u64,
+        from: u64,
+        until: u64,
+        since: Instant,
     },
     /// Lines that are wrong or missing in our copy
     Repair {
@@ -62,12 +74,16 @@ enum Purpose {
 pub struct Chat {
     pub info: Conversation,
     pub members: BTreeMap<String, Option<char>>,
-    /// The end of the log, without gaps. Empty until the conversation is shown.
+    /// A part of the log without gaps, usually its end. Empty until the conversation is shown.
     pub lines: Vec<Line>,
     /// Messages of the interface itself, each after a line
     pub notes: Vec<(u64, String)>,
     /// How many lines we want to have in `lines`
     wanted: u64,
+    /// Where `lines` end, if it is not the end of the log
+    until: Option<u64>,
+    /// The row that the user left at the bottom of the screen, if not at the end: a line, and a position after it
+    pub place: Option<(u64, usize, usize)>,
     /// The last line that came from the daemon. `info.last` may be ahead of it, if the line is on its way.
     received: u64,
     /// Lines that came from the daemon in this connection, or were checked
@@ -86,6 +102,8 @@ impl Chat {
             lines: Vec::new(),
             notes: Vec::new(),
             wanted: page,
+            until: None,
+            place: None,
             received: 0,
             trusted: Ranges::default(),
             resuming: false,
@@ -102,10 +120,23 @@ impl Chat {
         self.loading || self.resuming
     }
 
+    /// Whether `lines` go up to the end of the log.
+    pub fn has_end(&self) -> bool {
+        self.until.is_none()
+    }
+
     /// Whether there is nothing older than `lines`.
     pub fn is_complete(&self) -> bool {
         self.info.last == 0 || self.lines.first().is_some_and(|line| line.seq == 1)
     }
+}
+
+/// Something that happened in the interface or in its connection to the daemon.
+pub struct Entry {
+    pub number: u64,
+    pub at: i64,
+    pub text: String,
+    pub is_problem: bool,
 }
 
 pub struct Model {
@@ -123,7 +154,16 @@ pub struct Model {
     pub status: Status,
     pub networks: Vec<Network>,
     pub chats: BTreeMap<u64, Chat>,
+    /// The conversation that is shown, or `SYSTEM`
     pub current: Option<u64>,
+    /// Nobody chose what to show yet, so it goes to the first conversation that there is
+    undecided: bool,
+    /// Shown as a conversation, but has no lines: what it shows is `log`
+    system: Chat,
+    pub log: VecDeque<Entry>,
+    /// Lines received since the greeting, until everything is up to date
+    news: Option<usize>,
+    online_since: Option<Instant>,
     /// A channel to show as soon as we are in it
     awaited: Option<String>,
     /// Something changed since the last time it was drawn
@@ -144,7 +184,12 @@ impl Model {
             status: Status::default(),
             networks: Vec::new(),
             chats: BTreeMap::new(),
-            current: None,
+            current: Some(SYSTEM),
+            undecided: true,
+            system: Chat::new(system_info(), page),
+            log: VecDeque::new(),
+            news: None,
+            online_since: None,
             awaited: None,
             changed: true,
         }
@@ -169,10 +214,13 @@ impl Model {
     }
 
     pub fn current(&self) -> Option<&Chat> {
-        self.chats.get(self.current.as_ref()?)
+        match self.current? {
+            SYSTEM => Some(&self.system),
+            id => self.chats.get(&id),
+        }
     }
 
-    /// Conversations in the order of the list.
+    /// Conversations in the order of the list. The last one is the log of the interface.
     pub fn list(&self) -> Vec<&Chat> {
         let mut list: Vec<&Chat> = self
             .chats
@@ -188,12 +236,30 @@ impl Model {
                 info.name.to_lowercase(),
             )
         });
+        list.push(&self.system);
         list
+    }
+
+    /// Writes in the log of the interface.
+    fn record(&mut self, text: String, is_problem: bool) {
+        if self.log.len() >= MAX_LOG {
+            self.log.pop_front();
+        }
+        let number = self.log.back().map_or(1, |entry| entry.number + 1);
+        self.log.push_back(Entry {
+            number,
+            at: now(),
+            text,
+            is_problem,
+        });
+        self.changed = true;
     }
 
     /// Shows a message in the current conversation.
     pub fn note(&mut self, text: String) {
-        if let Some(chat) = self.current.and_then(|id| self.chats.get_mut(&id)) {
+        if self.current == Some(SYSTEM) {
+            self.record(text, true);
+        } else if let Some(chat) = self.current.and_then(|id| self.chats.get_mut(&id)) {
             let after = chat.lines.last().map_or(0, |line| line.seq);
             chat.notes.push((after, text));
         } else {
@@ -202,7 +268,18 @@ impl Model {
         self.changed = true;
     }
 
-    pub fn lost(&mut self, reason: String) {
+    pub fn connecting(&mut self, url: &str) {
+        self.system.info.topic = format!("connection to the daemon at {url}");
+        self.record(format!("Connecting to the daemon at {url}"), false);
+    }
+
+    pub fn lost(&mut self, reason: String, retry: Duration) {
+        let what = match self.online_since.take() {
+            Some(since) => format!("Lost the connection to the daemon after {}", lasted(since.elapsed())),
+            None => "Failed to connect to the daemon".to_string(),
+        };
+        self.record(format!("{what}: {reason}. Trying again in {}", lasted(retry)), true);
+        self.news = None;
         self.connected = false;
         self.pending.clear();
         self.requests.clear();
@@ -215,7 +292,18 @@ impl Model {
     }
 
     pub fn greeted(&mut self, hello: Hello) -> Result<()> {
-        self.cache.use_database(&hello.database)?;
+        let count = hello.conversations.len();
+        self.record(
+            format!("Connected to the daemon. Protocol {}, {count} conversations in the log", hello.version),
+            false,
+        );
+        let is_other = self.cache.use_database(&hello.database)?;
+        if is_other {
+            let text = "The log of the daemon was replaced or had other logs imported. Downloading it again";
+            self.record(text.to_string(), false);
+        }
+        self.online_since = Some(Instant::now());
+        self.news = Some(0);
         self.connected = true;
         self.problem = None;
         self.pending.clear();
@@ -223,12 +311,18 @@ impl Model {
         self.status = hello.status;
         self.networks = hello.networks;
         let mut old = std::mem::take(&mut self.chats);
+        if is_other {
+            // The numbers are of other lines now
+            old.clear();
+        }
         for info in hello.conversations {
             let id = info.id;
             let mut chat = Chat::new(info, self.page);
             if let Some(old) = old.remove(&id) {
                 chat.notes = old.notes;
                 chat.wanted = old.wanted;
+                chat.until = old.until;
+                chat.place = old.place;
             }
             self.chats.insert(id, chat);
         }
@@ -238,19 +332,51 @@ impl Model {
         for id in self.chats.keys().copied().collect::<Vec<_>>() {
             self.resume(id)?;
         }
-        if self.current.is_none_or(|id| !self.chats.contains_key(&id)) {
+        let is_missing = |id| id != SYSTEM && !self.chats.contains_key(&id);
+        if self.undecided || self.current.is_none_or(is_missing) {
             let list = self.list();
+            // Without any conversation, it is the log of the interface
             let first = list.iter().find(|chat| chat.info.kind != Kind::Server).or(list.first());
             self.current = first.map(|chat| chat.info.id);
+            self.undecided = self.current == Some(SYSTEM);
         }
-        if let Some(id) = self.current {
+        if let Some(id) = self.chats.get(&self.current.unwrap_or(SYSTEM)).map(|chat| chat.info.id) {
             self.show(id)?;
         }
+        self.check_news();
         self.changed = true;
         Ok(())
     }
 
     // The log
+
+    fn name_of(&self, id: u64) -> &str {
+        self.chats.get(&id).map_or("", |chat| &chat.info.name)
+    }
+
+    /// Writes in the log of the interface what came of the one of a conversation.
+    fn record_lines(&mut self, id: u64, lines: &[Line], how: &str) {
+        let (Some(first), Some(last)) = (lines.first(), lines.last()) else { return };
+        let date = |line: &Line| {
+            let time = chrono::DateTime::from_timestamp_millis(line.at).unwrap_or_default();
+            time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
+        };
+        let name = self.name_of(id);
+        let count = lines.len();
+        let word = if count == 1 { "line" } else { "lines" };
+        self.record(format!("Received {count} {word} of {name}, {} to {}{how}", date(first), date(last)), false);
+    }
+
+    /// Tells when all the conversations are up to date after connecting.
+    fn check_news(&mut self) {
+        if self.chats.values().any(|chat| chat.resuming) {
+            return;
+        }
+        if let Some(count) = self.news.take() {
+            let lines = if count == 1 { "line" } else { "lines" };
+            self.record(format!("Up to date, with {count} new {lines}"), false);
+        }
+    }
 
     /// Brings what is missing at the end of our copy, and checks what we have of the last days.
     fn resume(&mut self, id: u64) -> Result<()> {
@@ -376,7 +502,7 @@ impl Model {
             return Ok(());
         }
         let Some(chat) = self.chats.get_mut(&id) else { return Ok(()) };
-        chat.lines = self.cache.tail(id, chat.wanted)?;
+        chat.lines = self.cache.tail(id, chat.until, chat.wanted)?;
         self.changed = true;
         let interval = chat.lines.first().zip(chat.lines.last()).map(|(first, last)| (first.seq, last.seq));
         // The end is already being checked
@@ -389,18 +515,47 @@ impl Model {
     /// Makes a conversation the current one.
     pub fn show(&mut self, id: u64) -> Result<()> {
         if let Some(old) = self.current.filter(|old| *old != id).and_then(|old| self.chats.get_mut(&old)) {
-            old.lines = Vec::new();
-            old.wanted = self.page;
+            let lines = std::mem::take(&mut old.lines);
+            // To come back to the same place, whatever arrives meanwhile
+            (old.wanted, old.until) = match (old.place, lines.last()) {
+                (Some(_), Some(last)) => (lines.len() as u64, Some(last.seq)),
+                _ => (self.page, None),
+            };
         }
         self.current = Some(id);
-        self.reload(id)
+        self.undecided = false;
+        self.changed = true;
+        if let Some(chat) = self.chats.get_mut(&id) {
+            // Nothing arrived meanwhile
+            chat.until = chat.until.filter(|until| *until < chat.info.last);
+        }
+        self.reload(id)?;
+        if let Some(chat) = self.chats.get_mut(&id).filter(|chat| chat.lines.is_empty() && chat.until.is_some()) {
+            // They are not in our copy anymore
+            (chat.wanted, chat.until, chat.place) = (self.page, None, None);
+            self.reload(id)?;
+        }
+        Ok(())
+    }
+
+    /// Remembers where the user is in the current conversation.
+    pub fn set_place(&mut self, place: Option<(u64, usize, usize)>) {
+        match self.current {
+            Some(SYSTEM) => self.system.place = place,
+            Some(id) => {
+                if let Some(chat) = self.chats.get_mut(&id) {
+                    chat.place = place;
+                }
+            }
+            None => {}
+        }
     }
 
     /// Gets a page of older lines for the current conversation, from our copy or from the daemon.
     pub fn more(&mut self) -> Result<()> {
         let Some(id) = self.current else { return Ok(()) };
         let Some(chat) = self.chats.get_mut(&id) else { return Ok(()) };
-        if chat.is_loading() || chat.is_complete() {
+        if chat.is_loading() || chat.is_complete() || (chat.lines.is_empty() && !chat.has_end()) {
             return Ok(());
         }
         let first = chat.lines.first().map_or(chat.info.last + 1, |line| line.seq);
@@ -418,9 +573,109 @@ impl Model {
                 range: Range::Before(first),
                 limit: Some(self.page),
             };
-            self.request(command, Purpose::Older { conversation: id });
+            let name = self.name_of(id);
+            self.record(
+                format!("Older lines of {name} are not here. Asking for {} before line {first}", self.page),
+                false,
+            );
+            let since = Instant::now();
+            self.request(command, Purpose::Older { conversation: id, since });
         }
         Ok(())
+    }
+
+    /// Gets a page of newer lines, when the end of the log is not in `lines`.
+    pub fn newer(&mut self) -> Result<()> {
+        match self.current() {
+            Some(chat) if !chat.has_end() && !chat.is_loading() => {
+                let (Some(first), Some(last)) = (chat.lines.first(), chat.lines.last()) else {
+                    return Ok(());
+                };
+                self.open_window(first.seq, last.seq + 1, last.seq + self.page)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether our copy has a line of the current conversation.
+    pub fn has_line(&self, seq: u64) -> Result<bool> {
+        let Some(id) = self.current else { return Ok(false) };
+        Ok(!self.cache.get(id, seq, seq)?.is_empty())
+    }
+
+    /// Goes to the first lines of the current conversation, without loading all the others.
+    pub fn go_to_start(&mut self) -> Result<()> {
+        match self.current() {
+            Some(chat) if !chat.is_complete() && !chat.resuming => self.open_window(1, 1, self.page),
+            _ => Ok(()),
+        }
+    }
+
+    /// Goes back to the last lines of the current conversation.
+    pub fn go_to_end(&mut self) -> Result<()> {
+        let Some(chat) = self.current.and_then(|id| self.chats.get_mut(&id)) else {
+            return Ok(());
+        };
+        if chat.has_end() {
+            return Ok(());
+        }
+        chat.until = None;
+        chat.wanted = self.page;
+        let id = chat.info.id;
+        self.reload(id)
+    }
+
+    /// Shows the lines from one to another in the current conversation. The ones before `missing` are already here.
+    fn open_window(&mut self, from: u64, missing: u64, until: u64) -> Result<()> {
+        let Some(chat) = self.current.and_then(|id| self.chats.get_mut(&id)) else {
+            return Ok(());
+        };
+        let id = chat.info.id;
+        let until = until.min(chat.info.last);
+        let here = without_gaps(self.cache.get(id, missing, until)?).into_iter().next().unwrap_or_default();
+        let here = here
+            .first()
+            .zip(here.last())
+            .filter(|(first, _)| first.seq == missing)
+            .map(|(_, last)| last.seq);
+        if missing > until || here == Some(until) {
+            return self.set_window(id, from, until);
+        }
+        if let (Some(last), false) = (here, self.connected) {
+            // A part is better than nothing
+            return self.set_window(id, from, last);
+        }
+        if self.connected {
+            chat.loading = true;
+            let name = self.name_of(id);
+            self.record(format!("The lines {missing} to {until} of {name} are not here. Asking for them"), false);
+            let command = Command::Log {
+                conversation: id,
+                range: Range::Between { from: missing, to: until },
+                limit: None,
+            };
+            let purpose = Purpose::Window {
+                conversation: id,
+                from,
+                until,
+                since: Instant::now(),
+            };
+            self.request(command, purpose);
+        }
+        Ok(())
+    }
+
+    fn set_window(&mut self, id: u64, from: u64, until: u64) -> Result<()> {
+        // The user may have gone to another one meanwhile
+        if self.current != Some(id) {
+            return Ok(());
+        }
+        let Some(chat) = self.chats.get_mut(&id) else { return Ok(()) };
+        let last = chat.info.last.min(chat.received.max(until));
+        // At the end, follows the new lines again
+        chat.until = Some(until).filter(|until| *until < last);
+        chat.wanted = chat.until.unwrap_or(last) + 1 - from;
+        self.reload(id)
     }
 
     /// The user saw the end of the current conversation.
@@ -429,7 +684,7 @@ impl Model {
             return;
         };
         let Some(last) = chat.lines.last().map(|line| line.seq) else { return };
-        if !self.connected || chat.info.read >= last {
+        if !self.connected || chat.info.read >= last || !chat.has_end() {
             return;
         }
         chat.info.read = last;
@@ -459,10 +714,15 @@ impl Model {
     fn answer(&mut self, purpose: Purpose, response: Response) -> Result<()> {
         match (purpose, response) {
             (Purpose::Initial { conversation }, Response::Log(log)) => {
+                self.news = self.news.map(|count| count + log.lines.len());
+                self.record_lines(conversation, &log.lines, "");
                 self.add(conversation, &log.lines)?;
                 self.resumed(conversation)
             }
             (Purpose::Resume { conversation, from, to }, Response::Sync { valid, log }) => {
+                self.news = self.news.map(|count| count + log.lines.len());
+                let how = if valid { "" } else { ", in place of a wrong copy" };
+                self.record_lines(conversation, &log.lines, how);
                 if valid {
                     self.add(conversation, &log.lines)?;
                     if let Some(chat) = self.chats.get_mut(&conversation) {
@@ -473,7 +733,8 @@ impl Model {
                 }
                 self.resumed(conversation)
             }
-            (Purpose::Older { conversation }, Response::Log(Log { lines, .. })) => {
+            (Purpose::Older { conversation, since }, Response::Log(Log { lines, .. })) => {
+                self.record_lines(conversation, &lines, &format!(", in {} ms", since.elapsed().as_millis()));
                 self.add(conversation, &lines)?;
                 if let Some(chat) = self.chats.get_mut(&conversation) {
                     // Without lines there is no reason to try again
@@ -481,7 +742,24 @@ impl Model {
                 }
                 self.reload(conversation)
             }
+            (
+                Purpose::Window {
+                    conversation,
+                    from,
+                    until,
+                    since,
+                },
+                Response::Log(log),
+            ) => {
+                self.record_lines(conversation, &log.lines, &format!(", in {} ms", since.elapsed().as_millis()));
+                self.add(conversation, &log.lines)?;
+                if let Some(chat) = self.chats.get_mut(&conversation) {
+                    chat.loading = false;
+                }
+                self.set_window(conversation, from, until)
+            }
             (Purpose::Repair { conversation, from, to }, Response::Log(log)) => {
+                self.record_lines(conversation, &log.lines, "");
                 let first = log.lines.first().map_or(from, |line| line.seq);
                 self.store(conversation, first, to, &log.lines)?;
                 if first > from {
@@ -500,6 +778,9 @@ impl Model {
             ) => {
                 for ((&(from, to), checksum), right) in intervals.iter().zip(&checksums).zip(&right) {
                     if checksum != right {
+                        let name = self.name_of(conversation);
+                        let text = format!("The copy of the lines {from} to {to} of {name} is wrong. Getting them again");
+                        self.record(text, true);
                         self.repair(conversation, from, to);
                     }
                 }
@@ -532,6 +813,7 @@ impl Model {
             chat.resuming = false;
             chat.received = chat.received.max(last);
         }
+        self.check_news();
         self.reload(id)
     }
 
@@ -540,6 +822,9 @@ impl Model {
             // Our copy doesn't make sense to the daemon
             self.cache.forget(*conversation)?;
             return self.resume(*conversation);
+        }
+        if self.current != Some(SYSTEM) {
+            self.record(format!("The daemon refused a request: {message}"), true);
         }
         self.note(message);
         Ok(())
@@ -573,7 +858,7 @@ impl Model {
                 if awaited {
                     self.awaited = None;
                 }
-                if awaited || self.current.is_none() {
+                if awaited || self.undecided {
                     self.show(id)?;
                 }
             }
@@ -605,10 +890,16 @@ impl Model {
         }
         if has_gap {
             // The numbers tell that something was lost
+            let name = &self.chats[&id].info.name;
+            let text = format!("The lines {expected} to {} of {name} didn't arrive. Asking for them", first - 1);
+            self.record(text, true);
             self.repair(id, expected, first - 1);
         }
         let Some(chat) = self.chats.get_mut(&id) else { return Ok(()) };
-        if chat.lines.last().is_some_and(|line| line.seq + 1 == first) {
+        if !chat.has_end() {
+            // They are not in the part that is shown
+            Ok(())
+        } else if chat.lines.last().is_some_and(|line| line.seq + 1 == first) {
             chat.wanted += lines.len() as u64;
             chat.lines.extend(lines);
             Ok(())
@@ -677,6 +968,22 @@ impl Model {
         }
         let name = network.name.clone();
         self.request(Command::SetNetwork { network }, Purpose::ConnectTo { network: name });
+    }
+}
+
+fn system_info() -> Conversation {
+    Conversation {
+        id: SYSTEM,
+        network: String::new(),
+        kind: Kind::Server,
+        name: "System".to_string(),
+        open: true,
+        joined: false,
+        topic: String::new(),
+        modes: String::new(),
+        last: 0,
+        read: 0,
+        unread: 0,
     }
 }
 

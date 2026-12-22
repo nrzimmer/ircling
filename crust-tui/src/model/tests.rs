@@ -180,7 +180,8 @@ impl Tui {
                     }
                     self.model.receive(message).unwrap();
                 }
-                Ok(Incoming::Lost { reason }) => self.model.lost(reason),
+                Ok(Incoming::Connecting) => self.model.connecting("test"),
+                Ok(Incoming::Lost { reason, retry }) => self.model.lost(reason, retry),
                 Err(_) => {}
             }
             self.flush();
@@ -378,9 +379,13 @@ fn fills_the_gap_after_a_long_absence() {
 fn comes_back_after_losing_the_daemon() {
     let mut setup = Setup::new(1000);
     let mut tui = setup.tui(50);
+    let entry = |tui: &Tui, i: usize| tui.model.log[tui.model.log.len() - i].text.clone();
     tui.settle();
+    assert_eq!(tui.model.log[0].text, "Connecting to the daemon at test");
+    assert!(entry(&tui, 1).starts_with("Up to date, with "));
     tui.show("#chan");
-    tui.model.lost("test".into());
+    tui.model.lost("test".into(), Duration::from_secs(4));
+    assert_eq!(entry(&tui, 1), "Lost the connection to the daemon after 0 s: test. Trying again in 4 s");
     tui.model.act(Command::Disconnect);
     assert!(tui.model.requests.is_empty());
     setup.say(0..5);
@@ -400,4 +405,99 @@ fn comes_back_after_losing_the_daemon() {
                 .is_some_and(|chat| chat.lines.iter().any(|line| line.text.ends_with("message 4")))
     });
     assert_eq!(tui.model.current().unwrap().info.name, "#chan");
+}
+
+#[test]
+fn goes_to_the_start_and_comes_back() {
+    let mut setup = Setup::new(1000);
+    setup.say(0..300);
+    let mut tui = setup.tui(50);
+    tui.settle();
+    tui.show("#chan");
+    tui.until(|model| model.current().unwrap().lines.last().is_some_and(|line| line.text.ends_with("message 299")));
+    let seqs = |tui: &Tui| tui.model.current().unwrap().lines.iter().map(|line| line.seq).collect::<Vec<_>>();
+    let last = *seqs(&tui).last().unwrap();
+    // As if only the end was here
+    let id = tui.model.current.unwrap();
+    tui.model.cache.replace(id, 1, last - 60, &[]).unwrap();
+    tui.show("Net");
+    tui.show("#chan");
+    assert_eq!(seqs(&tui), (last - 49..=last).collect::<Vec<_>>());
+    tui.model.go_to_start().unwrap();
+    tui.flush();
+    tui.settle();
+    assert_eq!(seqs(&tui), (1..=50).collect::<Vec<_>>());
+    assert!(!tui.model.current().unwrap().has_end());
+
+    // What arrives is not shown there, nor read
+    setup.say(300..301);
+    tui.until(|model| model.current().unwrap().info.last == last + 1);
+    tui.model.seen();
+    tui.settle();
+    assert_eq!((seqs(&tui).len(), tui.model.current().unwrap().info.unread > 0), (50, true));
+
+    while !tui.model.current().unwrap().has_end() {
+        tui.model.newer().unwrap();
+        tui.flush();
+        tui.settle();
+    }
+    assert_eq!(seqs(&tui), (1..=last + 1).collect::<Vec<_>>());
+    setup.say(301..302);
+    tui.until(|model| model.current().unwrap().lines.last().unwrap().seq == last + 2);
+
+    tui.model.go_to_start().unwrap();
+    assert!(tui.model.current().unwrap().has_end(), "everything was already here");
+    tui.model.go_to_end().unwrap();
+    // Without the daemon, a part is better than nothing
+    tui.model.cache.replace(id, 31, 100, &[]).unwrap();
+    tui.show("Net");
+    tui.show("#chan");
+    tui.model.lost("test".into(), Duration::from_secs(1));
+    tui.model.go_to_start().unwrap();
+    assert_eq!(seqs(&tui), (1..=30).collect::<Vec<_>>());
+    tui.model.go_to_end().unwrap();
+    assert_eq!(*seqs(&tui).last().unwrap(), last + 2);
+}
+
+#[test]
+fn comes_back_to_the_same_place() {
+    let mut setup = Setup::new(1000);
+    setup.say(0..300);
+    let mut tui = setup.tui(50);
+    tui.settle();
+    tui.show("#chan");
+    tui.until(|model| model.current().unwrap().lines.last().is_some_and(|line| line.text.ends_with("message 299")));
+    let seqs = |tui: &Tui| tui.model.current().unwrap().lines.iter().map(|line| line.seq).collect::<Vec<_>>();
+    tui.model.more().unwrap();
+    tui.flush();
+    tui.settle();
+    let before = seqs(&tui);
+    let place = Some((before[20], 0, 1));
+    tui.model.set_place(place);
+    tui.show("Net");
+    setup.say(300..400);
+    let id = tui.model.chats.values().find(|chat| chat.info.name == "#chan").unwrap().info.id;
+    let last = before.last().unwrap() + 100;
+    tui.until(|model| model.chats[&id].info.last == last);
+    tui.show("#chan");
+    let chat = tui.model.current().unwrap();
+    assert_eq!((seqs(&tui), chat.place, chat.has_end()), (before.clone(), place, false));
+
+    // At the end, it follows what arrives
+    tui.model.go_to_end().unwrap();
+    tui.model.set_place(None);
+    tui.show("Net");
+    setup.say(400..401);
+    tui.until(|model| model.chats[&id].info.last == last + 1);
+    tui.show("#chan");
+    assert_eq!((seqs(&tui).last(), tui.model.current().unwrap().has_end()), (Some(&(last + 1)), true));
+
+    // If our copy was lost, there is nowhere to go back to
+    tui.model.set_place(place);
+    tui.show("Net");
+    tui.model.cache.replace(id, 1, last - 10, &[]).unwrap();
+    tui.model.chats.get_mut(&id).unwrap().until = Some(before[20]);
+    tui.show("#chan");
+    let chat = tui.model.current().unwrap();
+    assert_eq!((chat.place, chat.has_end(), chat.lines.is_empty()), (None, true, false));
 }

@@ -1,4 +1,4 @@
-use crate::model::Chat as ChatModel;
+use crate::model::{Chat as ChatModel, Entry};
 use crate::tui::constants::{MIN_BUFFER_LIST_WIDTH, MIN_NICK_LIST_WIDTH};
 use crate::tui::links::{self, find_urls, locate, word_at, Mark, Target};
 use crate::tui::position::{Point, Size};
@@ -26,6 +26,29 @@ struct Row {
     color: Color,
     text: String,
     marks: Vec<Mark>,
+    /// Where a day starts
+    is_day: bool,
+}
+
+/// The number of a line, the position of a note after it, and the part.
+pub type Key = (u64, usize, usize);
+
+/// Somewhere to go to, that may not be loaded yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Goal {
+    Start,
+    /// The start of the day of the row before this one
+    DayStart(Key),
+    /// The end of the day of the row after this one
+    DayEnd(Key),
+}
+
+/// What happened when trying to go to a goal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    Arrived,
+    NeedsOlder,
+    NeedsNewer,
 }
 
 pub struct Chat {
@@ -37,6 +60,9 @@ pub struct Chat {
     /// Rows of the screen and their columns under the mouse, if there is something to click. A link may have more
     /// than one.
     hovered: Vec<(usize, Range<usize>)>,
+    /// Whether the rows have the start and the end of the log
+    has_start: bool,
+    has_end: bool,
     dirty: bool,
 }
 
@@ -48,6 +74,8 @@ impl Chat {
             rows: Vec::new(),
             anchor: None,
             hovered: Vec::new(),
+            has_start: true,
+            has_end: true,
             dirty: true,
         }
     }
@@ -56,6 +84,8 @@ impl Chat {
     pub fn set(&mut self, chat: Option<&ChatModel>, raw: bool) {
         self.dirty = true;
         self.rows.clear();
+        self.has_start = chat.is_none_or(|chat| chat.is_complete());
+        self.has_end = chat.is_none_or(|chat| chat.has_end());
         let Some(chat) = chat else { return };
         let mut notes = chat.notes.iter().peekable();
         let first = chat.lines.first().map_or(0, |line| line.seq);
@@ -88,6 +118,26 @@ impl Chat {
         }
     }
 
+    /// Prepares the log of the interface.
+    pub fn set_log<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) {
+        self.dirty = true;
+        self.rows.clear();
+        (self.has_start, self.has_end) = (true, true);
+        let mut day = None;
+        for entry in entries {
+            let time = local_time(entry.at);
+            if day.replace(time.date_naive()) != Some(time.date_naive()) {
+                self.add((entry.number, 0, 0), None, &ChatMessage::ChangeDay { date: time.date_naive() });
+            }
+            let message = entry.text.clone();
+            let message = match entry.is_problem {
+                true => ChatMessage::Note { message },
+                false => ChatMessage::Info { message },
+            };
+            self.add((entry.number, 0, 1), Some(time.format("%H:%M ").to_string()), &message);
+        }
+    }
+
     /// Shows pairs of texts in two columns, from the start. The ones without the second are titles.
     pub fn set_manual(&mut self, manual: &[(String, String)]) {
         const COLUMN: usize = 24;
@@ -109,6 +159,7 @@ impl Chat {
                     color: if is_title { Color::Yellow } else { Color::Reset },
                     text,
                     marks: Vec::new(),
+                    is_day: false,
                 });
             }
         }
@@ -149,6 +200,7 @@ impl Chat {
                 color,
                 text,
                 marks,
+                is_day: i == 0 && matches!(message, ChatMessage::ChangeDay { .. }),
             });
         }
     }
@@ -219,6 +271,16 @@ impl Chat {
         }
     }
 
+    /// The last row on the screen, if it is not the end of the log.
+    pub fn place(&self) -> Option<Key> {
+        self.anchor
+    }
+
+    pub fn set_place(&mut self, place: Option<Key>) {
+        self.anchor = place;
+        self.dirty = true;
+    }
+
     pub fn is_at_bottom(&self) -> bool {
         self.anchor.is_none()
     }
@@ -226,6 +288,62 @@ impl Chat {
     /// Whether older lines are needed to fill the screen, with one more screen in advance.
     pub fn needs_more(&self) -> bool {
         self.end() < self.size.height as usize * 2
+    }
+
+    /// The same for newer lines, when the end is not here.
+    pub fn needs_newer(&self) -> bool {
+        !self.has_end && self.rows.len() - self.end() < self.size.height as usize
+    }
+
+    /// The start of the day of the first row on the screen, or of the previous day if it is already there.
+    pub fn day_start(&self) -> Option<Goal> {
+        self.visible().first().map(|row| Goal::DayStart(row.key))
+    }
+
+    /// The end of the day of the last row on the screen, or of the next day if it is already there.
+    pub fn day_end(&self) -> Option<Goal> {
+        self.visible().last().map(|row| Goal::DayEnd(row.key))
+    }
+
+    pub fn go_to(&mut self, goal: Goal) -> Progress {
+        match goal {
+            Goal::Start if self.has_start => self.put_first(0),
+            Goal::Start => return Progress::NeedsOlder,
+            Goal::DayStart(key) => {
+                let before = self.rows.partition_point(|row| row.key < key);
+                let start = self.rows[..before].iter().rposition(|row| row.is_day);
+                match start {
+                    // The first one may be in the middle of its day
+                    Some(i) if self.has_start || self.rows[..i].iter().any(|row| row.is_day) => self.put_first(i),
+                    _ if self.has_start => self.put_first(0),
+                    _ => return Progress::NeedsOlder,
+                }
+            }
+            Goal::DayEnd(key) => {
+                // If the next row starts a day, it is the end of that one
+                let after = (self.rows.partition_point(|row| row.key <= key) + 1).min(self.rows.len());
+                match self.rows[after..].iter().position(|row| row.is_day) {
+                    Some(i) => self.put_last(after + i),
+                    None if self.has_end => self.to_bottom(),
+                    None => return Progress::NeedsNewer,
+                }
+            }
+        }
+        Progress::Arrived
+    }
+
+    /// Puts a row at the top of the screen, or as close to it as possible.
+    fn put_first(&mut self, row: usize) {
+        self.put_last(row + self.size.height as usize);
+    }
+
+    /// Puts this number of rows up to the bottom of the screen.
+    fn put_last(&mut self, end: usize) {
+        let end = end.max(self.size.height as usize).min(self.rows.len());
+        // Without the end of the log, there is nothing to follow
+        let is_end = end == self.rows.len() && self.has_end;
+        self.anchor = self.rows[..end].last().filter(|_| !is_end).map(|row| row.key);
+        self.dirty = true;
     }
 
     pub fn page_up(&mut self) {
@@ -246,9 +364,7 @@ impl Chat {
     }
 
     pub fn scroll_down(&mut self, rows: usize) {
-        let end = self.end() + rows;
-        self.anchor = if end < self.rows.len() { Some(self.rows[end - 1].key) } else { None };
-        self.dirty = true;
+        self.put_last(self.end() + rows);
     }
 
     pub fn to_bottom(&mut self) {
@@ -311,6 +427,44 @@ mod tests {
                 .map(|seq| Line::new(seq, 0, Direction::In, true, None, text(seq).as_bytes()))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn goes_to_days() {
+        const DAY: i64 = 24 * 3600 * 1000;
+        // Lines 1 to 60, with 20 in each day. The first ones are not loaded.
+        let mut model = model(11, 60);
+        for line in &mut model.lines {
+            line.at = (line.seq as i64 - 1) / 20 * DAY + DAY;
+        }
+        let mut chat = Chat::new(80, 13); // 10 rows
+        chat.set(Some(&model), false);
+        let top = |chat: &Chat| (chat.visible()[0].key.0, chat.visible()[0].is_day);
+        let up = |chat: &mut Chat| chat.go_to(chat.day_start().unwrap());
+        let down = |chat: &mut Chat| chat.go_to(chat.day_end().unwrap());
+        assert_eq!((up(&mut chat), top(&chat)), (Progress::Arrived, (41, true)));
+        assert_eq!((up(&mut chat), top(&chat)), (Progress::Arrived, (21, true)));
+        let goal = chat.day_start().unwrap();
+        assert_eq!((chat.go_to(goal), top(&chat)), (Progress::NeedsOlder, (21, true)));
+        assert_eq!(chat.go_to(Goal::Start), Progress::NeedsOlder);
+        for seq in (1..11).rev() {
+            let text = b":a!u@h PRIVMSG #c :older";
+            model.lines.insert(0, Line::new(seq, DAY, Direction::In, true, None, text));
+        }
+        chat.set(Some(&model), false);
+        assert_eq!((chat.go_to(goal), top(&chat)), (Progress::Arrived, (1, true)));
+        assert_eq!((up(&mut chat), top(&chat)), (Progress::Arrived, (1, true)));
+        assert_eq!((down(&mut chat), last_shown(&chat)), (Progress::Arrived, 20));
+        assert_eq!((down(&mut chat), last_shown(&chat)), (Progress::Arrived, 40));
+        // The end is not here
+        chat.has_end = false;
+        assert_eq!((down(&mut chat), last_shown(&chat)), (Progress::NeedsNewer, 40));
+        chat.scroll_down(500);
+        assert!(!chat.is_at_bottom() && chat.needs_newer());
+        chat.has_end = true;
+        assert_eq!(down(&mut chat), Progress::Arrived);
+        assert!(chat.is_at_bottom());
+        assert_eq!((chat.go_to(Goal::Start), top(&chat)), (Progress::Arrived, (1, true)));
     }
 
     fn last_shown(chat: &Chat) -> u64 {

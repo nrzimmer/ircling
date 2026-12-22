@@ -24,6 +24,8 @@ pub struct BufferList {
 
 #[derive(Clone, PartialEq)]
 pub struct Item {
+    /// The digit of its shortcut
+    pub digit: Option<char>,
     pub name: String,
     pub color: Color,
     pub unread: u64,
@@ -71,7 +73,7 @@ impl BufferList {
     /// The number of its shortcut, the name and how many are unread.
     fn describe(&self, i: usize) -> String {
         let item = &self.list[i];
-        let number = if i < 10 { char::from(b'0' + (i as u8 + 1) % 10) } else { ' ' };
+        let number = item.digit.unwrap_or(' ');
         let mark = if item.current { '›' } else { ' ' };
         let unread = if item.unread > 0 { format!(" {}", item.unread) } else { String::new() };
         let room = (self.size.width as usize).saturating_sub(unread.len());
@@ -111,6 +113,7 @@ mod tests {
         let mut list = BufferList::new(80, 5);
         let items = |count: usize, current: usize| -> Vec<Item> {
             let item = |i| Item {
+                digit: char::from_digit(i as u32 + 1, 10),
                 name: format!("#channel-{i}-long"),
                 color: Color::Reset,
                 unread: if i == 1 { 12 } else { 0 },
@@ -126,6 +129,6 @@ mod tests {
         // More than the screen has
         list.set(items(12, 8));
         assert_eq!((list.at(0, 0), list.at(0, 4)), (Some(4), Some(8)));
-        assert_eq!((&list.describe(9)[..2], &list.describe(10)[..2]), ("0 ", "  "));
+        assert_eq!((&list.describe(8)[..1], &list.describe(9)[..2]), ("9", "  "));
     }
 }

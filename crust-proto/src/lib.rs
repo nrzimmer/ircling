@@ -4,10 +4,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use duration::lasted;
 pub use line::{Checksum, Direction, Line};
 
+mod duration;
 pub mod files;
 mod line;
+pub mod passwords;
 pub mod raw;
 
 /// Changes when a client made for the previous version would stop working.

@@ -26,7 +26,6 @@ pub use state::{Channel, Member, ServerFeatures};
 
 mod auth;
 mod message;
-mod passwords;
 mod repliestypes;
 mod state;
 mod stream;
@@ -565,7 +564,7 @@ impl Client {
                 at: now(),
                 direction: Direction::Out,
                 affected: self.affected_by_sent(&line),
-                bytes: passwords::hide(&line).into_bytes(),
+                bytes: crust_proto::passwords::hide(&line).into_bytes(),
                 complete: true,
                 sender: Some(self.nick.clone()),
             };

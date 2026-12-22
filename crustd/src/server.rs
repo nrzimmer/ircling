@@ -11,12 +11,12 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use crust_proto::{Command, ErrorCode, Message, Request, VERSION};
+use crust_proto::{lasted, Command, ErrorCode, Message, Request, VERSION};
 use tokio::sync::mpsc::Receiver;
 use tokio::time::{interval, timeout, Instant};
 
 use crate::core::Input;
-use crate::report::{lasted, say};
+use crate::report::say;
 
 /// The largest request. IRC lines are small, but a pasted text becomes many of them.
 const MAX_REQUEST: usize = 64 * 1024;

@@ -39,6 +39,11 @@ pub fn tui_cache() -> io::Result<PathBuf> {
     Ok(folder("XDG_CACHE_HOME", ".cache")?.join("crust-tui"))
 }
 
+/// What was typed in the terminal interface.
+pub fn tui_history() -> io::Result<PathBuf> {
+    Ok(folder("XDG_STATE_HOME", ".local/state")?.join("crust-tui").join("history.db"))
+}
+
 fn options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
     options.create(true);

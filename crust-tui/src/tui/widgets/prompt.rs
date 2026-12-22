@@ -1,6 +1,6 @@
 use std::cmp::max;
 use std::io;
-use std::ops::{AddAssign, SubAssign};
+use std::ops::{AddAssign, Range, SubAssign};
 
 use crossterm::cursor::MoveTo;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -82,6 +82,36 @@ impl Prompt {
         self.text = label;
     }
 
+    pub fn text(&self) -> String {
+        self.buffer.iter().collect()
+    }
+
+    /// Changes all the text, and goes to its end.
+    pub fn set_text(&mut self, text: &str) {
+        self.replace(0..self.buffer.len(), text);
+    }
+
+    pub fn before_cursor(&self) -> String {
+        self.buffer[..self.cursor.pos.min(self.buffer.len())].iter().collect()
+    }
+
+    pub fn has_space_at(&self, position: usize) -> bool {
+        self.buffer.get(position).is_some_and(|ch| ch.is_whitespace())
+    }
+
+    /// Changes a part of the text, and goes to the end of the new one.
+    pub fn replace(&mut self, part: Range<usize>, text: &str) {
+        let start = part.start;
+        self.buffer.splice(part, text.chars());
+        self.cursor.set(start + text.chars().count());
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub fn go_to(&mut self, position: usize) {
+        self.cursor.set(position);
+    }
+
     pub fn key_press(&mut self, event: KeyEvent) -> Option<String> {
         match event.code {
             KeyCode::Char(ch) if !event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
@@ -89,8 +119,6 @@ impl Prompt {
                 self.buffer.insert(self.cursor.pos, ch);
                 self.cursor += 1;
             }
-            KeyCode::Up => { /* Todo - implement prompt history */ }
-            KeyCode::Down => { /* Todo - implement prompt history */ }
             KeyCode::Left => {
                 self.key_left(event);
             }

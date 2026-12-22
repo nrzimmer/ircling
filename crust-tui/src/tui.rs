@@ -1,11 +1,13 @@
+use crate::history::{self, History};
 use crate::link::{Incoming, Link, Outgoing};
-use crate::model::Model;
+use crate::model::{Model, SYSTEM};
 use crate::tui::commands::{CmdErr, CmdOk};
+use crate::tui::completion::Completion;
 use crate::tui::constants::{MIN_CHAT_WIDTH, MIN_HEIGHT};
 use crate::tui::traits::{Dirty, Draw, Resize};
 use crate::tui::widgets::bufferlist::{BufferList, Item};
 use crate::tui::widgets::chat::message::local_time;
-use crate::tui::widgets::chat::Chat;
+use crate::tui::widgets::chat::{Chat, Goal, Progress};
 use crate::tui::widgets::nicklist::NickList;
 use crate::tui::widgets::prompt::Prompt;
 use crate::tui::widgets::status::Status;
@@ -17,12 +19,13 @@ use crossterm::style::{Color, Print, Stylize};
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use crossterm::{event, QueueableCommand};
 use crust_proto::raw::strip_formatting;
-use crust_proto::{Connection, Kind};
+use crust_proto::{Connection, Conversation, Kind};
 use std::io;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 mod commands;
+mod completion;
 mod constants;
 pub mod links;
 mod position;
@@ -54,9 +57,16 @@ pub struct Window {
     link: Link,
     connection: u64,
     model: Model,
+    history: History,
+    /// The names to choose from, after Tab
+    completion: Option<Completion>,
+    /// The address of the daemon
+    url: String,
     /// The conversation in `chat`
     shown: Option<u64>,
     raw: bool,
+    /// Where to go to in the log as soon as it is loaded
+    goal: Option<Goal>,
     /// The last nick clicked, to know when it is a double click
     clicked: Option<(Instant, String)>,
     /// Where the mouse is, after it moved for the first time
@@ -79,7 +89,7 @@ macro_rules! set_all_dirty {
 }
 
 impl Window {
-    pub fn new(width: u16, height: u16, link: Link, model: Model) -> Self {
+    pub fn new(width: u16, height: u16, link: Link, model: Model, history: History, url: String) -> Self {
         let mut result = Self {
             buffer_list: BufferList::new(width, height),
             topic: Topic::new(width, height),
@@ -96,8 +106,12 @@ impl Window {
             link,
             connection: 0,
             model,
+            history,
+            completion: None,
+            url,
             shown: None,
             raw: false,
+            goal: None,
             clicked: None,
             mouse_at: None,
             is_clickable: false,
@@ -222,6 +236,10 @@ impl Window {
                 self.update();
             }
             if self.can_draw() && self.help.is_none() {
+                redraw |= self.pursue_goal().map_err(cache_error)?;
+                if self.chat.needs_newer() {
+                    self.model.newer().map_err(cache_error)?;
+                }
                 if self.chat.is_at_bottom() {
                     self.model.seen();
                 }
@@ -256,38 +274,97 @@ impl Window {
                     self.model.greeted(hello)?;
                 }
                 Incoming::Message(message) => self.model.receive(message)?,
-                Incoming::Lost { reason } => self.model.lost(reason),
+                Incoming::Connecting => self.model.connecting(&self.url),
+                Incoming::Lost { reason, retry } => self.model.lost(reason, retry),
             }
         }
         Ok(())
     }
 
+    /// Remembers the place in the conversation that is shown, or shows the one that was just chosen. Has to be done
+    /// before anything that may change either.
+    fn sync(&mut self) {
+        if self.shown == self.model.current {
+            self.model.set_place(self.chat.place());
+        } else {
+            self.update();
+        }
+    }
+
     /// Returns whether to quit.
     fn key(&mut self, key: KeyEvent) -> rusqlite::Result<bool> {
+        self.sync();
+        match (key.code, self.completion.take()) {
+            (KeyCode::Tab | KeyCode::BackTab, completion) => {
+                self.complete(completion, key.code == KeyCode::Tab);
+                return Ok(false);
+            }
+            // As in zsh, it only accepts the name
+            (KeyCode::Enter, Some(completion)) if completion.has_choices() && completion.chosen.is_some() => {
+                self.model.changed = true;
+                return Ok(false);
+            }
+            (KeyCode::Esc, Some(completion)) => {
+                completion.undo(&mut self.prompt);
+                self.model.changed = true;
+                return Ok(false);
+            }
+            (_, Some(_)) => self.model.changed = true,
+            _ => {}
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::F(1) if self.help.is_none() => self.open_help(),
             KeyCode::F(1) | KeyCode::Esc => self.close_help(),
             KeyCode::Char('c') if control => return Ok(true),
+            KeyCode::Home if control => self.go_to_goal(Some(Goal::Start)),
+            KeyCode::End if control => self.go_to_end()?,
+            KeyCode::PageUp if control => {
+                let goal = self.scrolled().day_start();
+                self.go_to_goal(goal);
+            }
+            KeyCode::PageDown if control => {
+                let goal = self.scrolled().day_end();
+                self.go_to_goal(goal);
+            }
             KeyCode::Char('n') if control => self.change_conversation(1)?,
             KeyCode::Char('p') if control => self.change_conversation(-1)?,
             KeyCode::Down if alt => self.change_conversation(1)?,
             KeyCode::Up if alt => self.change_conversation(-1)?,
-            KeyCode::Char(digit @ '0'..='9') if alt => {
-                // In the order of the keyboard, where 0 is the last
-                let i = (digit as usize - '0' as usize + 9) % 10;
-                self.go_to(i)?;
+            KeyCode::Char('0') if alt => {
+                self.close_help();
+                self.model.show(SYSTEM)?;
+            }
+            KeyCode::Char(digit @ '1'..='9') if alt => {
+                let i = digit as usize - '1' as usize;
+                // The log of the interface is after the conversations, and only has its own shortcut
+                if i + 1 < self.model.list().len() {
+                    self.go_to(i)?;
+                }
             }
             KeyCode::Char('a') if alt => self.go_to_unread()?,
             // The status also tells the position
             KeyCode::PageUp => {
+                self.goal = None;
                 self.scrolled().page_up();
                 self.model.changed = true;
             }
             KeyCode::PageDown => {
+                self.goal = None;
                 self.scrolled().page_down();
                 self.model.changed = true;
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let typed = self.history_key();
+                let prompt = self.prompt.text();
+                let text = match key.code {
+                    KeyCode::Up => self.history.older(&typed, &prompt),
+                    _ => self.history.newer(&typed, &prompt),
+                };
+                if let Some(text) = self.check_history(text).flatten() {
+                    self.prompt.set_text(&text);
+                }
             }
             _ => {
                 if let Some(text) = self.prompt.key_press(key) {
@@ -298,7 +375,45 @@ impl Window {
         Ok(false)
     }
 
+    /// Completes the name before the cursor, or goes to the next one.
+    fn complete(&mut self, completion: Option<Completion>, forward: bool) {
+        self.model.changed = true;
+        if let Some(mut completion) = completion {
+            completion.go(&mut self.prompt, forward);
+            self.completion = Some(completion);
+            return;
+        }
+        let Some(current) = self.model.current() else { return };
+        let info = &current.info;
+        let is_here = |other: &Conversation| info.id == SYSTEM || other.network == info.network;
+        let others = || self.model.chats.values().map(|chat| &chat.info).filter(|other| is_here(other));
+        let channels = others().filter(|other| other.kind == Kind::Channel).map(|other| other.name.clone());
+        let queries = others().filter(|other| other.kind == Kind::Private && (other.open || other.id == info.id));
+        let nicks = current.members.keys().cloned().chain(queries.map(|other| other.name.clone()));
+        let nicks = nicks.chain(self.model.status.nick.clone()).collect();
+        let suffix = if info.kind == Kind::Channel { ": " } else { " " };
+        self.completion = Completion::start(&mut self.prompt, nicks, channels.collect(), suffix);
+        if let Some(completion) = self.completion.as_mut().filter(|_| !forward) {
+            completion.go(&mut self.prompt, false);
+        }
+    }
+
+    fn history_key(&self) -> history::Key {
+        let info = self.model.current().map(|chat| &chat.info);
+        info.map(|info| (info.network.to_lowercase(), info.name.to_lowercase())).unwrap_or_default()
+    }
+
+    /// It is not worth closing the interface if it fails.
+    fn check_history<T>(&mut self, result: rusqlite::Result<T>) -> Option<T> {
+        result
+            .map_err(|e| self.model.note(format!("Failed to use the history of what was typed: {e}")))
+            .ok()
+    }
+
     fn mouse(&mut self, mouse: MouseEvent) -> rusqlite::Result<()> {
+        if !matches!(mouse.kind, MouseEventKind::Moved) {
+            self.sync();
+        }
         if !self.can_draw() {
             return Ok(());
         }
@@ -323,10 +438,12 @@ impl Window {
                 }
             }
             MouseEventKind::ScrollUp => {
+                self.goal = None;
                 self.scrolled().scroll_up(WHEEL_ROWS);
                 self.model.changed = true;
             }
             MouseEventKind::ScrollDown => {
+                self.goal = None;
                 self.scrolled().scroll_down(WHEEL_ROWS);
                 self.model.changed = true;
             }
@@ -388,6 +505,57 @@ impl Window {
         }
     }
 
+    fn go_to_goal(&mut self, goal: Option<Goal>) {
+        self.model.changed = true;
+        match (&mut self.help, goal) {
+            (Some(help), Some(goal)) => {
+                help.go_to(goal);
+            }
+            _ => self.goal = goal,
+        }
+    }
+
+    fn go_to_end(&mut self) -> rusqlite::Result<()> {
+        self.goal = None;
+        self.scrolled().to_bottom();
+        self.model.changed = true;
+        if self.help.is_none() {
+            self.model.set_place(None);
+            self.model.go_to_end()?;
+        }
+        Ok(())
+    }
+
+    /// Goes to the goal, or asks for what is missing to get there. Returns whether it moved.
+    fn pursue_goal(&mut self) -> rusqlite::Result<bool> {
+        // After a change, only when the widget has it
+        let Some(goal) = self.goal.filter(|_| !self.model.changed) else {
+            return Ok(false);
+        };
+        let progress = self.chat.go_to(goal);
+        let lines = self.model.current().map(|chat| chat.lines.as_slice()).unwrap_or_default();
+        let next = match progress {
+            Progress::NeedsNewer => lines.last().map_or(0, |line| line.seq + 1),
+            _ if goal == Goal::Start => 1,
+            _ => lines.first().map_or(0, |line| line.seq.saturating_sub(1)),
+        };
+        match progress {
+            Progress::Arrived => {
+                self.goal = None;
+                // The status tells the position
+                self.model.changed = true;
+            }
+            _ if !self.model.connected && !self.model.has_line(next)? => {
+                self.goal = None;
+                self.model.note("Not connected to the daemon, and the rest of the log is not here".to_string());
+            }
+            Progress::NeedsOlder if goal == Goal::Start => self.model.go_to_start()?,
+            Progress::NeedsOlder => self.model.more()?,
+            Progress::NeedsNewer => self.model.newer()?,
+        }
+        Ok(progress == Progress::Arrived)
+    }
+
     /// What the keys and the wheel move.
     fn scrolled(&mut self) -> &mut Chat {
         self.help.as_mut().unwrap_or(&mut self.chat)
@@ -420,8 +588,14 @@ impl Window {
 
     fn run_command(&mut self, text: &str) -> rusqlite::Result<bool> {
         self.close_help();
-        self.chat.to_bottom();
-        self.model.changed = true;
+        let typed = self.history_key();
+        let is_secret = commands::has_password(&self.model, text);
+        let added = self.history.add(&typed, text, is_secret);
+        self.check_history(added);
+        // Without losing the place here when going to another conversation
+        if !commands::goes_elsewhere(text) {
+            self.go_to_end()?;
+        }
         match commands::try_run(&mut self.model, text) {
             Ok(CmdOk::Ran) => {}
             Ok(CmdOk::Print(lines)) => lines.into_iter().for_each(|line| self.model.note(line)),
@@ -442,13 +616,20 @@ impl Window {
     fn update(&mut self) {
         if self.shown != self.model.current {
             self.shown = self.model.current;
-            self.chat.to_bottom();
+            self.goal = None;
+            self.completion = None;
+            self.history.leave();
+            self.chat.set_place(self.model.current().and_then(|chat| chat.place));
         }
         let chat = self.model.current();
-        self.chat.set(chat, self.raw);
+        match self.model.current {
+            Some(SYSTEM) => self.chat.set_log(&self.model.log),
+            _ => self.chat.set(chat, self.raw),
+        }
 
-        let list = self.model.list().into_iter().map(|chat| {
+        let list = self.model.list().into_iter().enumerate().map(|(i, chat)| {
             let info = &chat.info;
+            let digit = if info.id == SYSTEM { Some('0') } else { char::from_digit(i as u32 + 1, 10) };
             let color = match () {
                 _ if Some(info.id) == self.model.current => Color::White,
                 _ if info.unread > 0 => Color::Yellow,
@@ -456,6 +637,7 @@ impl Window {
                 _ => Color::DarkCyan,
             };
             Item {
+                digit,
                 name: info.name.clone(),
                 color,
                 unread: info.unread,
@@ -479,6 +661,8 @@ impl Window {
         self.topic.set(strip_formatting(&topic.unwrap_or_default()));
 
         self.status.set(self.describe_status());
+        let choices = self.completion.as_ref().filter(|completion| completion.has_choices());
+        self.status.set_choices(choices.map(|completion| (completion.names.clone(), completion.chosen)));
         self.prompt
             .set(self.model.status.nick.as_ref().map(|nick| format!("[{nick}]")).unwrap_or_default());
     }
@@ -511,7 +695,7 @@ impl Window {
             if !chat.info.modes.is_empty() {
                 text += &format!(" | {} {}", chat.info.name, chat.info.modes);
             }
-            if chat.is_loading() {
+            if chat.is_loading() || self.goal.is_some() {
                 text += " | loading...";
             }
         }

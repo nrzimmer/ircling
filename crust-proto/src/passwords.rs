@@ -1,6 +1,6 @@
-//! Keeps passwords out of what we report.
+//! Keeps passwords out of what we report and store.
 
-use crust_proto::raw::RawMessage;
+use crate::raw::RawMessage;
 
 /// Services that take passwords in messages, and their commands that do.
 const SERVICES: [&str; 8] = ["NICKSERV", "NS", "CHANSERV", "CS", "USERSERV", "AUTHSERV", "Q", "X"];
