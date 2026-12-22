@@ -13,8 +13,16 @@ use crate::{impl_dirty, impl_resize};
 pub struct BufferList {
     pub pos: Point,
     pub size: Size,
-    list: Vec<(Color, String)>,
+    list: Vec<Item>,
     dirty: bool,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Item {
+    pub name: String,
+    pub color: Color,
+    pub unread: u64,
+    pub current: bool,
 }
 
 impl BufferList {
@@ -27,9 +35,33 @@ impl BufferList {
         }
     }
 
-    pub fn set(&mut self, list: Vec<(Color, String)>) {
+    pub fn set(&mut self, list: Vec<Item>) {
         self.dirty |= self.list != list;
         self.list = list;
+    }
+
+    /// The first one on the screen, so that the current one is visible when they don't fit.
+    fn first(&self) -> usize {
+        let height = self.size.height as usize;
+        let current = self.list.iter().position(|item| item.current).unwrap_or(0);
+        (current + 1).saturating_sub(height)
+    }
+
+    /// The position in the list of what is at this point of the screen.
+    pub fn at(&self, x: u16, y: u16) -> Option<usize> {
+        let inside = (self.pos.x..self.pos.x + self.size.width).contains(&x) && (self.pos.y..self.pos.y + self.size.height).contains(&y);
+        let i = self.first() + y.checked_sub(self.pos.y)? as usize;
+        (inside && i < self.list.len()).then_some(i)
+    }
+
+    /// The number of its shortcut, the name and how many are unread.
+    fn describe(&self, i: usize) -> String {
+        let item = &self.list[i];
+        let number = if i < 10 { char::from(b'0' + (i as u8 + 1) % 10) } else { ' ' };
+        let mark = if item.current { '›' } else { ' ' };
+        let unread = if item.unread > 0 { format!(" {}", item.unread) } else { String::new() };
+        let room = (self.size.width as usize).saturating_sub(unread.len());
+        format!("{}{unread}", fit(&format!("{number}{mark}{}", item.name), room))
     }
 }
 
@@ -38,9 +70,13 @@ impl Draw for BufferList {
         if self.dirty {
             self.dirty = false;
             for i in 0..self.size.height {
-                let (color, text) = self.list.get(i as usize).map_or((Color::Reset, ""), |(color, text)| (*color, text));
+                let i_list = self.first() + i as usize;
+                let (color, text) = match self.list.get(i_list) {
+                    Some(item) => (item.color, self.describe(i_list)),
+                    None => (Color::Reset, String::new()),
+                };
                 out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
-                out.queue(Print(fit(text, self.size.width as usize).with(color)))?;
+                out.queue(Print(fit(&text, self.size.width as usize).with(color)))?;
             }
         }
         Ok(())
@@ -49,3 +85,31 @@ impl Draw for BufferList {
 
 impl_resize!(for BufferList);
 impl_dirty!(for BufferList);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_what_was_clicked() {
+        let mut list = BufferList::new(80, 5);
+        let items = |count: usize, current: usize| -> Vec<Item> {
+            let item = |i| Item {
+                name: format!("#channel-{i}-long"),
+                color: Color::Reset,
+                unread: if i == 1 { 12 } else { 0 },
+                current: i == current,
+            };
+            (0..count).map(item).collect()
+        };
+        list.set(items(3, 0));
+        assert_eq!((list.at(0, 0), list.at(15, 2)), (Some(0), Some(2)));
+        assert_eq!((list.at(0, 3), list.at(16, 0)), (None, None));
+        assert_eq!(list.describe(0), "1›#channel-0-lon");
+        assert_eq!(list.describe(1), "2 #channel-1- 12");
+        // More than the screen has
+        list.set(items(12, 8));
+        assert_eq!((list.at(0, 0), list.at(0, 4)), (Some(4), Some(8)));
+        assert_eq!((&list.describe(9)[..2], &list.describe(10)[..2]), ("0 ", "  "));
+    }
+}

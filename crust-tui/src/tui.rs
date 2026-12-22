@@ -3,7 +3,7 @@ use crate::model::Model;
 use crate::tui::commands::{CmdErr, CmdOk};
 use crate::tui::constants::{MIN_CHAT_WIDTH, MIN_HEIGHT};
 use crate::tui::traits::{Dirty, Draw, Resize};
-use crate::tui::widgets::bufferlist::BufferList;
+use crate::tui::widgets::bufferlist::{BufferList, Item};
 use crate::tui::widgets::chat::message::local_time;
 use crate::tui::widgets::chat::Chat;
 use crate::tui::widgets::nicklist::NickList;
@@ -12,7 +12,7 @@ use crate::tui::widgets::status::Status;
 use crate::tui::widgets::topic::Topic;
 use crate::tui::widgets::vertbar::{VertBar, VertBarType};
 use crossterm::cursor::MoveTo;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::style::{Color, Print, Stylize};
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use crossterm::{event, QueueableCommand};
@@ -32,10 +32,14 @@ mod widgets;
 /// Lines to load by itself to fill the screen
 const MAX_AUTOMATIC: usize = 5000;
 
+const WHEEL_ROWS: usize = 3;
+
 pub struct Window {
     buffer_list: BufferList,
     topic: Topic,
     chat: Chat,
+    /// In place of the chat, when it is open
+    help: Option<Chat>,
     nicks: NickList,
     status: Status,
     prompt: Prompt,
@@ -71,6 +75,7 @@ impl Window {
             buffer_list: BufferList::new(width, height),
             topic: Topic::new(width, height),
             chat: Chat::new(width, height),
+            help: None,
             nicks: NickList::new(width, height),
             status: Status::new(width, height),
             prompt: Prompt::new(width, height),
@@ -112,7 +117,7 @@ impl Window {
         self.right_bar.draw(&mut self.out)?;
         self.buffer_list.draw(&mut self.out)?;
         self.topic.draw(&mut self.out)?;
-        self.chat.draw(&mut self.out)?;
+        self.help.as_mut().unwrap_or(&mut self.chat).draw(&mut self.out)?;
         self.nicks.draw(&mut self.out)?;
         self.status.draw(&mut self.out)?;
         self.prompt.draw(&mut self.out)?;
@@ -150,6 +155,10 @@ impl Window {
             (self.right_bar.pos.x.saturating_sub(self.chat.pos.x), self.right_bar.size.height).into(),
         );
 
+        if self.help.is_some() {
+            self.open_help();
+        }
+
         self.status.resize(
             (self.chat.pos.x, height.saturating_sub(2)).into(),
             self.status.size.set_width(self.topic.size.width),
@@ -174,10 +183,18 @@ impl Window {
             let mut wait = Duration::from_millis(16);
             while event::poll(wait).map_err(screen_error)? {
                 wait = Duration::ZERO;
-                redraw = true;
                 match event::read().map_err(screen_error)? {
-                    Event::Resize(width, height) => self.resize(width, height),
-                    Event::Key(key) if key.kind != KeyEventKind::Release && self.key(key).map_err(cache_error)? => return Ok(()),
+                    Event::Resize(width, height) => {
+                        redraw = true;
+                        self.resize(width, height);
+                    }
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        redraw = true;
+                        if self.key(key).map_err(cache_error)? {
+                            return Ok(());
+                        }
+                    }
+                    Event::Mouse(mouse) => self.mouse(mouse).map_err(cache_error)?,
                     _ => {}
                 }
             }
@@ -188,7 +205,7 @@ impl Window {
                 redraw = true;
                 self.update();
             }
-            if self.can_draw() {
+            if self.can_draw() && self.help.is_none() {
                 if self.chat.is_at_bottom() {
                     self.model.seen();
                 }
@@ -228,17 +245,28 @@ impl Window {
     /// Returns whether to quit.
     fn key(&mut self, key: KeyEvent) -> rusqlite::Result<bool> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            KeyCode::F(1) if self.help.is_none() => self.open_help(),
+            KeyCode::F(1) | KeyCode::Esc => self.close_help(),
             KeyCode::Char('c') if control => return Ok(true),
             KeyCode::Char('n') if control => self.change_conversation(1)?,
             KeyCode::Char('p') if control => self.change_conversation(-1)?,
+            KeyCode::Down if alt => self.change_conversation(1)?,
+            KeyCode::Up if alt => self.change_conversation(-1)?,
+            KeyCode::Char(digit @ '0'..='9') if alt => {
+                // In the order of the keyboard, where 0 is the last
+                let i = (digit as usize - '0' as usize + 9) % 10;
+                self.go_to(i)?;
+            }
+            KeyCode::Char('a') if alt => self.go_to_unread()?,
             // The status also tells the position
             KeyCode::PageUp => {
-                self.chat.page_up();
+                self.scrolled().page_up();
                 self.model.changed = true;
             }
             KeyCode::PageDown => {
-                self.chat.page_down();
+                self.scrolled().page_down();
                 self.model.changed = true;
             }
             _ => {
@@ -250,7 +278,66 @@ impl Window {
         Ok(false)
     }
 
+    fn mouse(&mut self, mouse: MouseEvent) -> rusqlite::Result<()> {
+        if !self.can_draw() {
+            return Ok(());
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(i) = self.buffer_list.at(mouse.column, mouse.row) {
+                    self.go_to(i)?;
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                self.scrolled().scroll_up(WHEEL_ROWS);
+                self.model.changed = true;
+            }
+            MouseEventKind::ScrollDown => {
+                self.scrolled().scroll_down(WHEEL_ROWS);
+                self.model.changed = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn open_help(&mut self) {
+        let mut help = Chat::new(self.width, self.height);
+        help.resize(self.chat.pos, self.chat.size);
+        help.set_manual(&commands::manual());
+        self.help = Some(help);
+        self.model.changed = true;
+    }
+
+    fn close_help(&mut self) {
+        if self.help.take().is_some() {
+            self.chat.dirty();
+            self.model.changed = true;
+        }
+    }
+
+    /// What the keys and the wheel move.
+    fn scrolled(&mut self) -> &mut Chat {
+        self.help.as_mut().unwrap_or(&mut self.chat)
+    }
+
+    /// Shows the conversation in this position of the list, if there is one.
+    fn go_to(&mut self, i: usize) -> rusqlite::Result<()> {
+        self.close_help();
+        let id = self.model.list().get(i).map(|chat| chat.info.id);
+        id.map_or(Ok(()), |id| self.model.show(id))
+    }
+
+    /// Goes to the next conversation with something unread.
+    fn go_to_unread(&mut self) -> rusqlite::Result<()> {
+        let list = self.model.list();
+        let current = list.iter().position(|chat| Some(chat.info.id) == self.model.current).unwrap_or(0);
+        let next = (1..list.len()).map(|step| (current + step) % list.len()).find(|i| list[*i].info.unread > 0);
+        next.map_or(Ok(()), |i| self.go_to(i))
+    }
+
     fn change_conversation(&mut self, step: isize) -> rusqlite::Result<()> {
+        self.close_help();
         let list: Vec<u64> = self.model.list().iter().map(|chat| chat.info.id).collect();
         if list.is_empty() {
             return Ok(());
@@ -260,6 +347,7 @@ impl Window {
     }
 
     fn run_command(&mut self, text: &str) -> rusqlite::Result<bool> {
+        self.close_help();
         self.chat.to_bottom();
         self.model.changed = true;
         match commands::try_run(&mut self.model, text) {
@@ -268,6 +356,7 @@ impl Window {
             Ok(CmdOk::ToggleRaw) => {
                 self.raw = !self.raw;
             }
+            Ok(CmdOk::Help) => self.open_help(),
             Ok(CmdOk::Quit) => return Ok(true),
             Err(CmdErr::InvalidCommand(name)) => self.model.note(format!("Unknown command {name}. Try /help")),
             Err(CmdErr::InvalidParameters(usage)) => self.model.note(format!("Usage: {usage}")),
@@ -294,9 +383,12 @@ impl Window {
                 _ if info.kind == Kind::Channel && !info.joined => Color::DarkGrey,
                 _ => Color::DarkCyan,
             };
-            let mark = if Some(info.id) == self.model.current { '›' } else { ' ' };
-            let unread = if info.unread > 0 { format!("{} ", info.unread) } else { String::new() };
-            (color, format!("{mark}{unread}{}", info.name))
+            Item {
+                name: info.name.clone(),
+                color,
+                unread: info.unread,
+                current: Some(info.id) == self.model.current,
+            }
         });
         self.buffer_list.set(list.collect());
 
@@ -308,7 +400,7 @@ impl Window {
             .map(|(nick, symbol)| (Color::Cyan, format!("{}{nick}", symbol.unwrap_or(' '))));
         self.nicks.set(nicks.collect());
 
-        let topic = chat.map(|chat| match chat.info.topic.as_str() {
+        let topic = chat.filter(|_| self.help.is_none()).map(|chat| match chat.info.topic.as_str() {
             "" => chat.info.name.clone(),
             topic => format!("{}: {topic}", chat.info.name),
         });
@@ -320,16 +412,20 @@ impl Window {
     }
 
     fn describe_status(&self) -> String {
+        if let Some(help) = &self.help {
+            let more = if help.is_at_bottom() { "" } else { " | Page Down for more" };
+            return format!(" Help - F1 or Esc to close{more}");
+        }
         let problem = |text: &Option<String>| text.as_ref().map(|text| format!(" - {}", strip_formatting(text))).unwrap_or_default();
         if !self.model.connected {
-            return format!(" Not connected to the daemon{}", problem(&self.model.problem));
+            return format!(" Not connected to the daemon{} | F1: help", problem(&self.model.problem));
         }
         let status = &self.model.status;
         let network = status.network.as_deref().unwrap_or_default();
         let mut text = match status.connection {
             Connection::Online => format!(" {network}"),
             Connection::Connecting => format!(" Connecting to {network}..."),
-            Connection::Disconnected if network.is_empty() => " Not connected. Use /connect, or /help".to_string(),
+            Connection::Disconnected if network.is_empty() => " Not connected. Use /connect".to_string(),
             Connection::Disconnected => format!(" Disconnected from {network}"),
         };
         if let Some(account) = &status.account {
@@ -353,6 +449,6 @@ impl Window {
         if !self.chat.is_at_bottom() {
             text += " | Page Down for more";
         }
-        text
+        text + " | F1: help"
     }
 }

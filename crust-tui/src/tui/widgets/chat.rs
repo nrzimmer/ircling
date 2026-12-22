@@ -9,6 +9,7 @@ use crossterm::style::{Color, Print, Stylize};
 use crossterm::QueueableCommand;
 use message::{local_time, ChatMessage};
 use std::io;
+use unicode_width::UnicodeWidthStr;
 
 pub mod message;
 
@@ -80,6 +81,33 @@ impl Chat {
         }
     }
 
+    /// Shows pairs of texts in two columns, from the start. The ones without the second are titles.
+    pub fn set_manual(&mut self, manual: &[(String, String)]) {
+        const COLUMN: usize = 24;
+        self.dirty = true;
+        self.rows.clear();
+        for (i, (left, right)) in manual.iter().enumerate() {
+            let is_title = right.is_empty();
+            let texts = match left.width() {
+                _ if is_title => vec![left.clone()],
+                // Doesn't fit in the column
+                width if width + 2 >= COLUMN => vec![format!("  {left}"), format!("{}{right}", " ".repeat(COLUMN))],
+                _ => vec![format!("{}{right}", fit(&format!("  {left}"), COLUMN))],
+            };
+            let indent = if is_title { 0 } else { COLUMN };
+            let width = self.size.width.max(1) as usize;
+            for (part, text) in texts.iter().flat_map(|text| wrap(text, width, indent)).enumerate() {
+                self.rows.push(Row {
+                    key: (i as u64, 0, part),
+                    color: if is_title { Color::Yellow } else { Color::Reset },
+                    text,
+                });
+            }
+        }
+        let bottom = self.rows.get((self.size.height as usize).saturating_sub(1));
+        self.anchor = bottom.filter(|_| self.rows.len() > self.size.height as usize).map(|row| row.key);
+    }
+
     fn add(&mut self, key: (u64, usize, usize), time: Option<String>, message: &ChatMessage) {
         let (color, text) = message.render();
         let text = format!("{}{text}", time.unwrap_or_else(|| " ".repeat(TIME_WIDTH)));
@@ -110,16 +138,24 @@ impl Chat {
     }
 
     pub fn page_up(&mut self) {
+        self.scroll_up((self.size.height as usize).saturating_sub(1));
+    }
+
+    pub fn page_down(&mut self) {
+        self.scroll_down((self.size.height as usize).saturating_sub(1));
+    }
+
+    pub fn scroll_up(&mut self, rows: usize) {
         let height = self.size.height as usize;
-        let end = self.end().saturating_sub(height.saturating_sub(1)).max(height.min(self.rows.len()));
+        let end = self.end().saturating_sub(rows).max(height.min(self.rows.len()));
         if end < self.rows.len() && end > 0 {
             self.anchor = Some(self.rows[end - 1].key);
         }
         self.dirty = true;
     }
 
-    pub fn page_down(&mut self) {
-        let end = self.end() + (self.size.height as usize).saturating_sub(1);
+    pub fn scroll_down(&mut self, rows: usize) {
+        let end = self.end() + rows;
         self.anchor = if end < self.rows.len() { Some(self.rows[end - 1].key) } else { None };
         self.dirty = true;
     }

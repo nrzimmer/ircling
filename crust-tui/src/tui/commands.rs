@@ -19,6 +19,7 @@ pub enum CmdOk {
     Print(Vec<String>),
     /// Shows or hides what is normally not shown
     ToggleRaw,
+    Help,
     Quit,
 }
 
@@ -132,7 +133,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         names: &["help", "h"],
-        description: "Print help",
+        description: "Open this help, or explain a command",
         signature: "/help [command]",
         run: help,
     },
@@ -312,12 +313,47 @@ fn raw(model: &mut Model, argument: &str) -> CommandResult {
     Ok(Ran)
 }
 
+const KEYS: &[(&str, &str)] = &[
+    ("F1", "Open or close this help. Esc also closes it"),
+    ("Click", "Go to a conversation of the list"),
+    ("Alt+1 ... Alt+0", "Go to the conversation with this number"),
+    ("Alt+Up, Alt+Down", "Previous and next conversation. Also Ctrl+P and Ctrl+N"),
+    ("Alt+A", "Next conversation with unread messages"),
+    ("Page Up, Page Down", "Move in the log. Also the mouse wheel"),
+    ("Left, Right", "Move in the text. With Ctrl, by words"),
+    ("Home, End", "Start and end of the text"),
+    ("Ctrl+Delete", "Delete the next word"),
+    ("Shift+mouse", "Select text, in most terminals"),
+    ("Ctrl+C", "Close the interface, like /quit"),
+];
+
+/// Everything that can be done, as pairs with what it does. Titles have nothing in the second.
+pub fn manual() -> Vec<(String, String)> {
+    let title = |text: &str| (text.to_string(), String::new());
+    let mut manual = vec![title("KEYS")];
+    manual.extend(KEYS.iter().map(|(key, description)| (key.to_string(), description.to_string())));
+    manual.push(title(""));
+    manual.push(title("COMMANDS"));
+    manual.extend(COMMANDS.iter().map(|command| {
+        let others: Vec<String> = command.names[1..].iter().map(|name| format!("/{name}")).collect();
+        let others = if others.is_empty() {
+            String::new()
+        } else {
+            format!(". Also {}", others.join(", "))
+        };
+        (command.signature.to_string(), format!("{}{others}", command.description))
+    }));
+    manual.push(title(""));
+    manual.push(title(
+        "Anything else you type is said in the conversation. To say something that starts with /, type // instead.",
+    ));
+    manual
+}
+
 fn help(_: &mut Model, argument: &str) -> CommandResult {
     let describe = |command: &Command| format!("{} - {}", command.signature, command.description);
     if argument.is_empty() {
-        let mut lines: Vec<String> = COMMANDS.iter().map(describe).collect();
-        lines.push("Page Up and Page Down move in the log. Ctrl+N and Ctrl+P change the conversation.".to_string());
-        return Ok(Print(lines));
+        return Ok(Help);
     }
     let name = argument.trim_start_matches('/');
     let command = find_command(name).ok_or_else(|| InvalidCommand(format!("/{name}")))?;

@@ -1,6 +1,7 @@
 use std::io::stdout;
 use std::process::ExitCode;
 
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, ExecutableCommand};
 use crust_proto::files;
@@ -42,12 +43,14 @@ fn run() -> Result<(), String> {
     }));
     terminal::enable_raw_mode().map_err(|e| format!("Failed to use the terminal: {e}"))?;
     let _ = stdout().execute(EnterAlternateScreen);
+    let _ = stdout().execute(EnableMouseCapture);
     let result = tui::Window::new(width, height, link, model).run();
     restore();
     result
 }
 
 fn restore() {
+    let _ = stdout().execute(DisableMouseCapture);
     let _ = stdout().execute(LeaveAlternateScreen);
     let _ = stdout().execute(cursor::Show);
     let _ = terminal::disable_raw_mode();

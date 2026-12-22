@@ -29,9 +29,12 @@ Then open `crust-tui`:
 
 - `/connect <host> [+]<port>` adds a network and connects to it, with TLS if there is a `+`. The next times,
   `/connect <network>` is enough. When the connection drops, the daemon connects again and returns to the channels.
-- `/join <channel>`, `/query <nick>`, `/help` for the others, and `/quit` to close only the interface.
-- Page Up and Page Down move in the log, Ctrl+N and Ctrl+P change the conversation, and `/log` shows every line as it
-  was on the network.
+- F1 opens the help, with all the keys and commands.
+- `/join <channel>`, `/query <nick>`, and `/quit` to close only the interface.
+- To change the conversation, click on it, or use Alt+1 to Alt+0 (the numbers in the list), Alt+Up and Alt+Down, or
+  Ctrl+P and Ctrl+N. Alt+A goes to the next one with unread messages.
+- Page Up, Page Down and the wheel move in the log, and `/log` shows every line as it was on the network.
+- To select text with the mouse, hold Shift.
 
 ## Configuration
 
