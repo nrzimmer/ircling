@@ -23,6 +23,9 @@ use crate::store::{Record, Store, Stored};
 const TICK: Duration = Duration::from_millis(20);
 const IDLE_TICK: Duration = Duration::from_millis(500);
 const MIN_RETRY: Duration = Duration::from_secs(5);
+/// Between attempts to go back to channels that refused us. It doubles each time.
+const MIN_REJOIN: Duration = Duration::from_secs(5);
+const MAX_REJOIN: Duration = Duration::from_secs(600);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 /// A connection that lasted this long was fine, so the next retry is quick again.
 const STABLE: Duration = Duration::from_secs(60);
@@ -77,6 +80,9 @@ pub struct Core {
     active: Option<Active>,
     retry: Option<Instant>,
     retry_wait: Duration,
+    /// When to try again the channels we should be in and are not
+    rejoin: Option<Instant>,
+    rejoin_wait: Duration,
     /// Traffic not yet in the log. Normally empty, it only accumulates if writing fails.
     pending: Vec<Record>,
     log_retry: Option<Instant>,
@@ -102,6 +108,8 @@ impl Core {
             status,
             active: None,
             retry_wait: MIN_RETRY,
+            rejoin: None,
+            rejoin_wait: MIN_REJOIN,
             pending: Vec::new(),
             log_retry: None,
             views: HashMap::new(),
@@ -136,6 +144,9 @@ impl Core {
                 self.update_status(|status| status.problem = Some(problem));
                 self.schedule_retry();
             }
+        }
+        if self.rejoin.is_some_and(|at| at <= Instant::now()) {
+            self.rejoin();
         }
         if let Some(active) = &mut self.active {
             let events = active.client.poll();
@@ -513,6 +524,7 @@ impl Core {
                         status.nick = Some(nick);
                         status.problem = None;
                     });
+                    self.rejoin_wait = MIN_REJOIN;
                     self.rejoin();
                 }
                 IrcEvent::Authenticated { account } => self.update_status(|status| status.account = Some(account)),
@@ -547,6 +559,7 @@ impl Core {
             self.retry_wait = MIN_RETRY;
         }
         self.join_keys.clear();
+        self.rejoin = None;
         for id in std::mem::take(&mut self.views).into_keys() {
             if let Err(e) = self.broadcast_conversation(id) {
                 eprintln!("Failed to read a conversation: {e}");
@@ -561,8 +574,9 @@ impl Core {
         self.schedule_retry();
     }
 
-    /// Joins again the channels we were in.
+    /// Joins again the channels we were in, and keeps trying the ones that refuse.
     fn rejoin(&mut self) {
+        self.rejoin = None;
         let conversations = match self.store.conversations() {
             Ok(conversations) => conversations,
             Err(e) => return eprintln!("Failed to read the channels: {e}"),
@@ -570,7 +584,9 @@ impl Core {
         let Some(active) = &mut self.active else { return };
         let network = self.status.network.as_deref().unwrap_or_default();
         let mut names = String::new();
-        for channel in conversations.iter().filter(|c| c.wanted && c.network.eq_ignore_ascii_case(network)) {
+        let missing = |c: &&Stored| c.wanted && c.network.eq_ignore_ascii_case(network) && !self.views.contains_key(&c.id);
+        for channel in conversations.iter().filter(missing) {
+            self.rejoin = Some(Instant::now() + self.rejoin_wait);
             if let Some(key) = &channel.join_key {
                 self.join_keys.insert(channel.key.clone(), key.clone());
                 let _ = active.client.join_with_key(&channel.name, key);
@@ -587,6 +603,7 @@ impl Core {
         if !names.is_empty() {
             let _ = active.client.join(&names);
         }
+        self.rejoin_wait = (self.rejoin_wait * 2).min(MAX_REJOIN);
     }
 
     fn write_log(&mut self) {

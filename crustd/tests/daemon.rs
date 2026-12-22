@@ -375,6 +375,22 @@ fn goes_back_to_the_channels_after_a_restart() {
 }
 
 #[test]
+fn insists_on_channels_that_refuse() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    let (daemon, irc, mut client, chan) = joined(&home, &listener);
+    drop(irc);
+    let mut irc = Irc::accept(&listener);
+    irc.welcome();
+    irc.expect("JOIN #chan");
+    irc.send(":srv 474 me #chan :Cannot join channel (+b)\n");
+    // After MIN_REJOIN
+    irc.accept_join("#chan");
+    client.wait_conversation(|c| c.id == chan && c.joined);
+    daemon.stop();
+}
+
+#[test]
 fn connects_again_when_the_connection_ends() {
     let (listener, port) = listener();
     let home = Home::new(port, 1000);
