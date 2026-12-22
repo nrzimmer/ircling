@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::ToSocketAddrs;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -16,10 +15,12 @@ use rustls::ClientConfig;
 
 use stream::Stream;
 
+pub use auth::{Auth, AuthMethod};
 pub use message::{ServerMessage, Source};
 pub use repliestypes::Replies;
 pub use state::{Channel, Member, ServerFeatures};
 
+mod auth;
 mod message;
 mod repliestypes;
 mod state;
@@ -36,6 +37,8 @@ const IDLE_BEFORE_PING: Duration = Duration::from_secs(120);
 const PING_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the server has to close the connection after QUIT.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the login may delay everything else.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Flood control, as in RFC 1459: each line costs 2s and we can be up to 10s ahead.
 const LINE_COST: Duration = Duration::from_secs(2);
 const MAX_AHEAD: Duration = Duration::from_secs(10);
@@ -102,6 +105,14 @@ pub enum Event {
     Registered {
         nick: String,
     },
+    /// Logged in to the account configured for this server.
+    Authenticated {
+        account: String,
+    },
+    /// The automatic login failed. The connection goes on without it.
+    AuthFailed {
+        reason: String,
+    },
     /// The connection ended or could not be made.
     Disconnected {
         reason: String,
@@ -120,6 +131,8 @@ impl fmt::Display for Event {
         match self {
             Event::Connecting => write!(f, "Connecting..."),
             Event::Registered { nick } => write!(f, "Connected as {nick}"),
+            Event::Authenticated { account } => write!(f, "Logged in as {account}"),
+            Event::AuthFailed { reason } => write!(f, "Login failed: {}", message::strip_formatting(reason)),
             Event::Disconnected { reason } => write!(f, "Disconnected: {}", message::strip_formatting(reason)),
             Event::Message { message, .. } => message.fmt(f),
         }
@@ -228,12 +241,25 @@ enum Connection {
     Open(Link),
 }
 
+/// What the automatic login is waiting for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Login {
+    /// The list of capabilities, which may take several lines
+    SaslOffer(String),
+    SaslAccepted,
+    SaslResult,
+    QChallenge,
+    QResult,
+}
+
 pub struct Client {
     connection: Connection,
     user_info: UserInfo,
     alternative_nicks: Vec<String>,
     password: Option<String>,
     tls_config: Option<Arc<ClientConfig>>,
+    /// Accounts by host name
+    auths: BTreeMap<String, Auth>,
 
     // Everything below belongs to the current connection
     nick: String,
@@ -241,6 +267,9 @@ pub struct Client {
     user_host: Option<String>,
     nick_attempts: usize,
     registered: bool,
+    auth: Option<Auth>,
+    /// The login in progress and when it started
+    login: Option<(Login, Instant)>,
     features: ServerFeatures,
     /// Joined channels by folded name
     channels: BTreeMap<String, Channel>,
@@ -260,9 +289,12 @@ impl Client {
             alternative_nicks,
             password: None,
             tls_config: None,
+            auths: BTreeMap::new(),
             user_host: None,
             nick_attempts: 0,
             registered: false,
+            auth: None,
+            login: None,
             features: ServerFeatures::default(),
             channels: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -285,9 +317,22 @@ impl Client {
         self.tls_config = config;
     }
 
-    /// Starts connecting, without encryption. The result arrives as [`Event::Registered`] or [`Event::Disconnected`].
-    pub fn connect<A: ToSocketAddrs + Send + 'static>(&mut self, addr: A) -> Result {
-        self.start_connecting(move || Stream::open(addr))
+    /// Logs in automatically whenever we connect to `host`.
+    pub fn add_auth(&mut self, host: &str, auth: Auth) -> Result {
+        check_word(&auth.account)?;
+        if auth.password.is_empty() || auth.password.contains('\0') {
+            // Without the value, which would end up in a message
+            return Err(ClientError::InvalidParameter("password".to_string()));
+        }
+        self.auths.insert(host.to_ascii_lowercase(), auth);
+        Ok(())
+    }
+
+    /// Starts connecting, without encryption. The result arrives as [`Event::Registered`] or
+    /// [`Event::Disconnected`].
+    pub fn connect(&mut self, host: &str, port: u16) -> Result {
+        let addr = (host.to_string(), port);
+        self.start_connecting(host, move || Stream::open(addr))
     }
 
     /// Like [`Client::connect`], but with TLS. Fails if the certificate is not valid for `host`.
@@ -295,14 +340,15 @@ impl Client {
         let name = ServerName::try_from(host.to_string()).map_err(|_| ClientError::InvalidParameter(host.to_string()))?;
         let addr = (host.to_string(), port);
         let config = self.tls_config.clone();
-        self.start_connecting(move || Stream::open_tls(addr, name, config))
+        self.start_connecting(host, move || Stream::open_tls(addr, name, config))
     }
 
-    fn start_connecting(&mut self, open: impl FnOnce() -> io::Result<Stream> + Send + 'static) -> Result {
+    fn start_connecting(&mut self, host: &str, open: impl FnOnce() -> io::Result<Stream> + Send + 'static) -> Result {
         if !matches!(self.connection, Connection::Disconnected) {
             return Err(ClientError::AlreadyConnected);
         }
         self.nick = self.user_info.nick.clone();
+        self.auth = self.auths.get(&host.to_ascii_lowercase()).cloned();
         self.user_host = None;
         self.nick_attempts = 0;
         self.features = ServerFeatures::default();
@@ -361,6 +407,9 @@ impl Client {
             }
         }
 
+        if self.login.as_ref().is_some_and(|(_, started)| started.elapsed() > LOGIN_TIMEOUT) {
+            self.finish_login(Err("No answer".to_string()));
+        }
         self.release_queue();
         if let (None, Connection::Open(link)) = (&end, &mut self.connection) {
             end = link.flush().err().map(|e| e.to_string());
@@ -381,6 +430,16 @@ impl Client {
         };
         match result {
             Ok(mut link) => {
+                if self.auth.as_ref().is_some_and(|auth| auth.method == AuthMethod::Sasl) {
+                    if link.stream.is_tls() {
+                        // Holds the registration until CAP END
+                        link.push_line("CAP LS 302");
+                        self.login = Some((Login::SaslOffer(String::new()), Instant::now()));
+                    } else {
+                        let reason = "SASL needs TLS, to protect the password".to_string();
+                        self.events.push(Event::AuthFailed { reason });
+                    }
+                }
                 if let Some(password) = &self.password {
                     link.push_line(&format!("PASS :{password}"));
                 }
@@ -395,6 +454,7 @@ impl Client {
     fn disconnected(&mut self, reason: String) {
         self.connection = Connection::Disconnected;
         self.registered = false;
+        self.login = None;
         self.channels.clear();
         self.queue.clear();
         self.events.push(Event::Disconnected { reason });
@@ -409,7 +469,7 @@ impl Client {
         }
     }
 
-    /// Queues a line, which waits for the registration and for the flood control.
+    /// Queues a line, which waits for the registration, the login and for the flood control.
     fn enqueue(&mut self, line: String) -> Result {
         match &self.connection {
             Connection::Open(link) if link.quit_sent.is_none() => {
@@ -421,7 +481,7 @@ impl Client {
     }
 
     fn release_queue(&mut self) {
-        if !self.registered {
+        if !self.registered || self.login.is_some() {
             return;
         }
         let now = Instant::now();
@@ -613,6 +673,20 @@ impl Client {
                 self.send_now(&format!("PONG :{token}"));
                 return;
             }
+            ServerMessage::Cap { subcommand, params } => {
+                self.handle_cap(subcommand, params);
+                return;
+            }
+            ServerMessage::Authenticate { data } => {
+                if data == "+" && self.login_is(&Login::SaslAccepted) {
+                    self.login = Some((Login::SaslResult, Instant::now()));
+                    for line in self.auth.iter().flat_map(Auth::sasl_plain).collect::<Vec<_>>() {
+                        self.send_now(&line);
+                    }
+                }
+                return;
+            }
+            ServerMessage::Notice { from, message, .. } if auth::is_q(from) && self.handle_q(message) => return,
             // Only answers our own keepalive
             ServerMessage::Pong { .. } => return,
             ServerMessage::PrivMsg { dest, .. }
@@ -674,7 +748,12 @@ impl Client {
                     channel.topic = topic.clone();
                 }
             }
-            ServerMessage::Numeric { reply, params, .. } => channels = self.handle_numeric(reply, params),
+            ServerMessage::Numeric { number, reply, params } => {
+                if (900..=907).contains(number) {
+                    self.handle_sasl_result(*number, params);
+                }
+                channels = self.handle_numeric(reply, params);
+            }
             ServerMessage::Invite { .. } | ServerMessage::Error { .. } | ServerMessage::Misc { .. } => {}
         }
 
@@ -701,6 +780,13 @@ impl Client {
                 self.nick = nick.to_string();
                 self.registered = true;
                 self.events.push(Event::Registered { nick: nick.to_string() });
+                if self.login.is_some() {
+                    self.finish_login(Err("The server doesn't support SASL".to_string()));
+                }
+                if self.auth.as_ref().is_some_and(|auth| auth.method == AuthMethod::Q) {
+                    self.send_now(&format!("PRIVMSG {} :CHALLENGE", auth::Q_ADDRESS));
+                    self.login = Some((Login::QChallenge, Instant::now()));
+                }
             }
             // 005 was RPL_BOUNCE in RFC 2812, but servers use it for ISUPPORT
             (Replies::RPL_BOUNCE, [_, tokens @ .., _]) => tokens.iter().for_each(|token| self.features.apply(token)),
@@ -740,6 +826,90 @@ impl Client {
         // The last parameter is free text. NAMES has the channel in the third one.
         let middle = params.split_last().map_or(&[][..], |(_, middle)| middle);
         middle.iter().skip(1).take(2).find_map(|param| self.joined(param).pop()).into_iter().collect()
+    }
+
+    fn login_is(&self, step: &Login) -> bool {
+        self.login.as_ref().is_some_and(|(current, _)| current == step)
+    }
+
+    /// Ends the login in progress and lets everything else go on.
+    fn finish_login(&mut self, result: std::result::Result<(), String>) {
+        if self.login.take().is_none() {
+            return;
+        }
+        if !self.registered {
+            self.send_now("CAP END");
+        }
+        let account = self.auth.as_ref().map(|auth| auth.account.clone()).unwrap_or_default();
+        self.events.push(match result {
+            Ok(()) => Event::Authenticated { account },
+            Err(reason) => Event::AuthFailed { reason },
+        });
+    }
+
+    fn handle_cap(&mut self, subcommand: &str, params: &[String]) {
+        let Some((Login::SaslOffer(offer), _)) = &mut self.login else { return };
+        match (subcommand, params) {
+            // With "*", more lines follow
+            ("LS", [more, list]) if more == "*" => {
+                offer.push_str(list);
+                offer.push(' ');
+            }
+            ("LS", [list, ..]) => {
+                offer.push_str(list);
+                // sasl[=MECHANISM,...]
+                let plain = offer.split_whitespace().any(|capability| match capability.split_once('=') {
+                    Some((name, mechanisms)) => name == "sasl" && mechanisms.split(',').any(|m| m == "PLAIN"),
+                    None => capability == "sasl",
+                });
+                if plain {
+                    self.send_now("CAP REQ :sasl");
+                } else {
+                    self.finish_login(Err("The server doesn't support SASL PLAIN".to_string()));
+                }
+            }
+            ("ACK", _) => {
+                self.login = Some((Login::SaslAccepted, Instant::now()));
+                self.send_now("AUTHENTICATE PLAIN");
+            }
+            ("NAK", _) => self.finish_login(Err("The server refused SASL".to_string())),
+            _ => {}
+        }
+    }
+
+    fn handle_sasl_result(&mut self, number: u16, params: &[String]) {
+        if !self.login_is(&Login::SaslAccepted) && !self.login_is(&Login::SaslResult) {
+            return;
+        }
+        match number {
+            903 | 907 => self.finish_login(Ok(())),
+            902 | 904 | 905 | 906 => self.finish_login(Err(params.last().cloned().unwrap_or_default())),
+            _ => {}
+        }
+    }
+
+    /// Handles a notice from Q. Returns whether it only matters to the login.
+    fn handle_q(&mut self, notice: &str) -> bool {
+        let Some(auth) = &self.auth else { return false };
+        if self.login_is(&Login::QChallenge) && notice.starts_with("CHALLENGE ") {
+            match auth.q_answer(notice) {
+                Some(answer) => {
+                    self.send_now(&format!("PRIVMSG {} :{answer}", auth::Q_ADDRESS));
+                    self.login = Some((Login::QResult, Instant::now()));
+                }
+                None => self.finish_login(Err("Q doesn't accept HMAC-SHA-256".to_string())),
+            }
+            return true;
+        }
+        if self.login.is_some() {
+            // "You are now logged in as <account>.", which may be translated to the language of the account
+            let logged_in = self.login_is(&Login::QResult)
+                && notice
+                    .split_whitespace()
+                    .any(|word| word.trim_end_matches('.').eq_ignore_ascii_case(&auth.account));
+            self.finish_login(if logged_in { Ok(()) } else { Err(notice.to_string()) });
+        }
+        false
     }
 
     fn try_next_nick(&mut self) {

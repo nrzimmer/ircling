@@ -239,7 +239,7 @@ impl Window {
                         todo_ui!();
                     }
                     CmdErr::InvalidParameters => {
-                        todo_ui!();
+                        self.chat.append("Invalid parameters".into());
                     }
                     CmdErr::InvalidCommand(cmd) => {
                         todo_ui!(CmdErr::InvalidCommand(cmd));

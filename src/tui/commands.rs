@@ -74,13 +74,15 @@ impl CommandParser {
         let chunks: Vec<&str> = argument.split(' ').filter(|s| !s.is_empty()).collect();
         match &chunks[..] {
             &[ip, port] => {
-                if let Some(port) = port.strip_prefix('+') {
-                    let port = port.parse().map_err(|_| InvalidParameters)?;
-                    if let Err(ClientError::InvalidParameter(_)) = self.client.borrow_mut().connect_tls(ip, port) {
-                        return Err(InvalidParameters);
-                    }
-                } else {
-                    let _ = self.client.borrow_mut().connect(format!("{ip}:{port}"));
+                let (tls, port) = match port.strip_prefix('+') {
+                    Some(port) => (true, port),
+                    None => (false, port),
+                };
+                let port = port.parse().map_err(|_| InvalidParameters)?;
+                let mut client = self.client.borrow_mut();
+                let result = if tls { client.connect_tls(ip, port) } else { client.connect(ip, port) };
+                if let Err(ClientError::InvalidParameter(_)) = result {
+                    return Err(InvalidParameters);
                 }
                 Ok(Ran)
             }
@@ -93,7 +95,7 @@ impl CommandParser {
             return Err(AlreadyConnected);
         }
 
-        let _ = self.client.borrow_mut().connect(format!("irc.quakenet.org:6667"));
+        let _ = self.client.borrow_mut().connect("irc.quakenet.org", 6667);
         Ok(Ran)
     }
 

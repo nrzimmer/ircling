@@ -193,6 +193,14 @@ pub enum ServerMessage {
     Error {
         message: String,
     },
+    /// Capability negotiation. `params` starts after the subcommand.
+    Cap {
+        subcommand: String,
+        params: Vec<String>,
+    },
+    Authenticate {
+        data: String,
+    },
     /// `params[0]` is the target of the reply, normally our own nick.
     Numeric {
         number: u16,
@@ -284,6 +292,12 @@ impl ServerMessage {
                 nick: params.next()?,
                 channel: params.next()?,
             },
+            // CAP <nick> <subcommand> ...
+            "CAP" => ServerMessage::Cap {
+                subcommand: params.nth(1)?.to_ascii_uppercase(),
+                params: params.collect(),
+            },
+            "AUTHENTICATE" => ServerMessage::Authenticate { data: params.next()? },
             "ERROR" => ServerMessage::Error {
                 message: params.next().unwrap_or_default(),
             },
@@ -350,6 +364,8 @@ impl fmt::Display for ServerMessage {
             ServerMessage::Topic { from, channel, topic } => format!("[{channel}] {from} changed the topic to: {topic}"),
             ServerMessage::Invite { from, nick, channel } => format!("{from} invited {nick} to {channel}"),
             ServerMessage::Error { message } => format!("ERROR: {message}"),
+            ServerMessage::Cap { subcommand, params } => format!("CAP {subcommand} {}", params.join(" ")),
+            ServerMessage::Authenticate { data } => format!("AUTHENTICATE {data}"),
             ServerMessage::Numeric { params, .. } => params.get(1..).unwrap_or_default().join(" "),
             ServerMessage::Misc { data } => format!("<<< {data}"),
         };

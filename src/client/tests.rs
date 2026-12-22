@@ -49,7 +49,7 @@ fn new_client(alternatives: &[&str]) -> Client {
 
 fn connect(client: &mut Client) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    client.connect(listener.local_addr().unwrap()).unwrap();
+    client.connect("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
     let (stream, _) = listener.accept().unwrap();
     stream.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
     let mut server = Server {
@@ -202,10 +202,10 @@ fn reports_the_end_of_the_connection() {
 
 #[test]
 fn reports_a_refused_connection() {
-    let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut client = new_client(&[]);
-    client.connect(addr).unwrap();
-    assert_eq!(client.connect(addr), Err(ClientError::AlreadyConnected));
+    client.connect("127.0.0.1", port).unwrap();
+    assert_eq!(client.connect("127.0.0.1", port), Err(ClientError::AlreadyConnected));
     poll_until(&mut client, |_, events| matches!(events.last(), Some(Event::Disconnected { .. })));
 }
 
@@ -245,15 +245,17 @@ fn decodes_latin1() {
 #[ignore]
 fn real_server() {
     let addr = std::env::var("CRUST_TEST_SERVER").expect("CRUST_TEST_SERVER not set");
+    let (host, port) = addr.split_once(':').unwrap();
+    let port = port.parse().unwrap();
     let mut a = new_client(&[]);
     let mut b = new_client(&["crustb"]);
 
-    a.connect(addr.clone()).unwrap();
+    a.connect(host, port).unwrap();
     poll_until(&mut a, |c, _| c.is_registered());
     a.join("crust-test").unwrap();
     poll_until(&mut a, |c, _| c.channel("#crust-test").is_some_and(|c| !c.modes.is_empty()));
 
-    b.connect(addr).unwrap();
+    b.connect(host, port).unwrap();
     poll_until(&mut b, |c, _| c.is_registered());
     assert_eq!(b.nick(), "crustb");
     b.join("#crust-test").unwrap();
@@ -319,20 +321,24 @@ fn expect_tls_failure(client: &mut Client, host: &str, port: u16, expected: &str
     assert!(reason.contains(expected), "{reason}");
 }
 
-#[test]
-fn talks_over_tls() {
+/// Connects with TLS, without expecting anything.
+fn accept_tls(client: &mut Client) -> Server {
     let (client_config, server_config) = tls_configs();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = new_client(&[]);
     client.set_tls_config(Some(client_config));
     client.connect_tls("localhost", listener.local_addr().unwrap().port()).unwrap();
-
     let (tcp, _) = listener.accept().unwrap();
     tcp.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
     let tls = StreamOwned::new(ServerConnection::new(server_config).unwrap(), tcp);
-    let mut server = Server {
+    Server {
         reader: BufReader::new(Box::new(tls)),
-    };
+    }
+}
+
+#[test]
+fn talks_over_tls() {
+    let mut client = new_client(&[]);
+    let mut server = accept_tls(&mut client);
     server.expect(&mut client, "NICK me");
     server.expect(&mut client, "USER user 0 * :Real Name");
     assert!(client.is_tls());
@@ -385,4 +391,160 @@ fn system_authorities() {
     let host = std::env::var("CRUST_TEST_TLS_HOST").expect("CRUST_TEST_TLS_HOST not set");
     let name = ServerName::try_from(host.clone()).unwrap();
     assert!(Stream::open_tls((host, 6697), name, None).unwrap().is_tls());
+}
+
+fn auth(method: AuthMethod) -> Auth {
+    Auth {
+        method,
+        account: "fishking".into(),
+        password: "ZZZZZZZZZZ".into(),
+    }
+}
+
+/// A client that offered SASL, up to the point where the server lists its capabilities.
+fn connect_sasl() -> (Client, Server) {
+    let mut client = new_client(&[]);
+    client.add_auth("LocalHost", auth(AuthMethod::Sasl)).unwrap();
+    let mut server = accept_tls(&mut client);
+    server.expect(&mut client, "CAP LS 302");
+    server.expect(&mut client, "NICK me");
+    server.expect(&mut client, "USER user 0 * :Real Name");
+    (client, server)
+}
+
+#[track_caller]
+fn expect_auth_failure(client: &mut Client, expected: &str) {
+    poll_until(client, |_, events| {
+        events.iter().any(|e| matches!(e, Event::AuthFailed { reason } if reason.contains(expected)))
+    });
+}
+
+#[test]
+fn logs_in_with_sasl() {
+    let (mut client, mut server) = connect_sasl();
+    server.send(":srv CAP * LS * :multi-prefix sasl=EXTERNAL,PLAIN\n:srv CAP * LS :server-time\n");
+    server.expect(&mut client, "CAP REQ :sasl");
+    server.send(":srv CAP me ACK :sasl\n");
+    server.expect(&mut client, "AUTHENTICATE PLAIN");
+    server.send("AUTHENTICATE +\n");
+    server.expect(&mut client, "AUTHENTICATE AGZpc2hraW5nAFpaWlpaWlpaWlo=");
+    server.send(":srv 900 me me!u@h fishking :You are now logged in\n:srv 903 me :SASL authentication successful\n");
+    server.expect(&mut client, "CAP END");
+    server.send(":srv 001 me :Welcome\n");
+    let events = poll_until(&mut client, |c, _| c.is_registered());
+    assert!(events.contains(&Event::Authenticated { account: "fishking".into() }));
+}
+
+#[test]
+fn goes_on_when_sasl_fails() {
+    let (mut client, mut server) = connect_sasl();
+    server.send(":srv CAP * LS :sasl\n");
+    server.expect(&mut client, "CAP REQ :sasl");
+    server.send(":srv CAP me ACK :sasl\n");
+    server.expect(&mut client, "AUTHENTICATE PLAIN");
+    server.send(":srv 904 me :SASL authentication failed\n");
+    server.expect(&mut client, "CAP END");
+    client.join("chan").unwrap();
+    server.send(":srv 001 me :Welcome\n");
+    server.expect(&mut client, "JOIN #chan");
+
+    let (mut client, mut server) = connect_sasl();
+    server.send(":srv CAP * LS :sasl=EXTERNAL\n");
+    server.expect(&mut client, "CAP END");
+
+    // A server so old that it ignores CAP
+    let (mut client, mut server) = connect_sasl();
+    server.send(":srv 421 me CAP :Unknown command\n:srv 001 me :Welcome\n");
+    expect_auth_failure(&mut client, "doesn't support SASL");
+}
+
+#[test]
+fn does_not_send_the_password_without_tls() {
+    let mut client = new_client(&[]);
+    client.add_auth("127.0.0.1", auth(AuthMethod::Sasl)).unwrap();
+    connect(&mut client); // expects NICK as the first line
+    expect_auth_failure(&mut client, "needs TLS");
+}
+
+fn connect_q() -> (Client, Server) {
+    let mut client = new_client(&[]);
+    client.add_auth("127.0.0.1", auth(AuthMethod::Q)).unwrap();
+    let mut server = connect(&mut client);
+    client.join("chan").unwrap();
+    server.send(":srv 001 me :Welcome\n");
+    server.expect(&mut client, "PRIVMSG Q@CServe.quakenet.org :CHALLENGE");
+    (client, server)
+}
+
+const Q: &str = ":Q!TheQBot@CServe.quakenet.org NOTICE me";
+const CHALLENGE: &str = "CHALLENGE 12345678901234567890123456789012 HMAC-MD5 HMAC-SHA-1 HMAC-SHA-256 LEGACY-MD5";
+const Q_ANSWER: &str = "PRIVMSG Q@CServe.quakenet.org :CHALLENGEAUTH fishking 504056d53b2fc4fd783dc4f086dabc59f845d201e650b96dfa95dacc8cac2892 HMAC-SHA-256";
+
+#[test]
+fn logs_in_with_q_before_joining() {
+    let (mut client, mut server) = connect_q();
+    // An impostor gets no answer
+    server.send(&format!(":Q!TheQBot@evil.example NOTICE me :CHALLENGE 666 HMAC-SHA-256\n{Q} :{CHALLENGE}\n"));
+    server.expect(&mut client, Q_ANSWER);
+    assert_eq!(client.queue.len(), 1);
+    server.send(&format!("{Q} :You are now logged in as FishKing.\n"));
+    server.expect(&mut client, "JOIN #chan");
+    assert!(client.poll().contains(&Event::Authenticated { account: "fishking".into() }));
+}
+
+#[test]
+fn joins_even_if_q_refuses() {
+    let (mut client, mut server) = connect_q();
+    server.send(&format!("{Q} :{CHALLENGE}\n"));
+    server.expect(&mut client, Q_ANSWER);
+    server.send(&format!("{Q} :Username or password incorrect.\n"));
+    server.expect(&mut client, "JOIN #chan");
+    expect_auth_failure(&mut client, "incorrect");
+}
+
+#[test]
+fn joins_even_if_q_is_away() {
+    let (mut client, mut server) = connect_q();
+    client.login.as_mut().unwrap().1 -= LOGIN_TIMEOUT;
+    server.expect(&mut client, "JOIN #chan");
+    expect_auth_failure(&mut client, "No answer");
+}
+
+/// Registers an account with NickServ on Ergo and logs in by SASL. The server must use a certificate for
+/// `localhost`, given as DER: `CRUST_TEST_ERGO_TLS=port CRUST_TEST_CERT=file cargo test real_sasl -- --ignored`
+#[test]
+#[ignore]
+fn real_sasl() {
+    let port = std::env::var("CRUST_TEST_ERGO_TLS").expect("CRUST_TEST_ERGO_TLS not set").parse().unwrap();
+    let certificate = std::fs::read(std::env::var("CRUST_TEST_CERT").expect("CRUST_TEST_CERT not set")).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.into()).unwrap();
+    let config = stream::config_with_roots(roots).unwrap();
+    let mut client = new_client(&[]);
+    client.set_tls_config(Some(config));
+
+    // The nick becomes the account
+    let info = UserInfo::new("fishking".into(), "user".into(), "Real Name".into()).unwrap();
+    let mut owner = Client::new(info, vec![]);
+    owner.set_tls_config(client.tls_config.clone());
+    owner.connect_tls("localhost", port).unwrap();
+    poll_until(&mut owner, |c, _| c.is_registered());
+    owner.send_message("NickServ", "REGISTER ZZZZZZZZZZ").unwrap();
+    poll_until(&mut owner, |_, events| events.iter().any(|e| e.to_string().contains("Account created")));
+
+    client.add_auth("localhost", auth(AuthMethod::Sasl)).unwrap();
+    client.connect_tls("localhost", port).unwrap();
+    let events = poll_until(&mut client, |c, _| c.is_registered());
+    assert!(events.contains(&Event::Authenticated { account: "fishking".into() }), "{events:#?}");
+    client.quit("").unwrap();
+    poll_until(&mut client, |c, _| !c.is_connected());
+
+    let wrong = Auth {
+        password: "wrong".into(),
+        ..auth(AuthMethod::Sasl)
+    };
+    client.add_auth("localhost", wrong).unwrap();
+    client.connect_tls("localhost", port).unwrap();
+    let events = poll_until(&mut client, |c, _| c.is_registered());
+    assert!(events.iter().any(|e| matches!(e, Event::AuthFailed { .. })), "{events:#?}");
 }

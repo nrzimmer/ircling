@@ -17,11 +17,15 @@ mod tui;
 
 pub fn main() -> Result<(), usize> {
     let config = match Config::load() {
-        Some(config) => {
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(1);
+        }
+        Ok(Some(config)) => {
             println!("{config:?}");
             config
         }
-        None => match config::request_config() {
+        Ok(None) => match config::request_config() {
             Some(config) => {
                 config.save();
                 config
@@ -41,7 +45,15 @@ pub fn main() -> Result<(), usize> {
             return Err(1);
         }
     };
-    let client = Client::new(user_info, user.nicknames[1..].to_vec());
+    let mut client = Client::new(user_info, user.nicknames[1..].to_vec());
+    for server in config.servers.iter().flatten() {
+        if let Some(auth) = &server.auth {
+            if let Err(e) = client.add_auth(&server.address, auth.clone()) {
+                eprintln!("Invalid login for {}: {e}", server.address);
+                return Err(1);
+            }
+        }
+    }
 
     thread::sleep(Duration::from_millis(1000));
     let (w, h) = terminal::size().unwrap();

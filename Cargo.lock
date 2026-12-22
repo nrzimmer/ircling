@@ -126,6 +126,8 @@ dependencies = [
 name = "crust"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
  "bytes",
  "crossterm",
  "lazy_static",
