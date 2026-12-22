@@ -7,6 +7,7 @@ happened while they were closed, and can be closed without leaving the network.
 - `crust-proto`: what the daemon and the interfaces say to each other, described in [PROTOCOL.md](PROTOCOL.md)
 - `crustd`: the daemon
 - `crust-tui`: the terminal interface
+- `crust-web`: the web interface, for computers and phones
 
 ## Installing
 
@@ -96,6 +97,21 @@ location /ws {
     proxy_read_timeout 90s;
 }
 ```
+
+## Web interface
+
+It is only static files, without anything to build or install. In the server:
+
+1. Copy the content of `crust-web/public` to a folder of nginx, such as `/var/www/crust`.
+2. Use [crust-web/nginx.conf](crust-web/nginx.conf) as the example of the site. It serves the files and passes `/ws`, in
+   the same folder, to the daemon. HTTPS is needed, since the token passes there.
+3. Put the address in `allowed_origins`, in `~/.config/crust`, and restart the daemon.
+
+Then open it and enter the token, which stays in that browser. In a phone, "Add to home screen" makes it look like an
+app. F1 or Help has the keys and commands, which are the same ones of `crust-tui`. To change the token, erase the file of
+the old one and restart the daemon: every client needs the new one.
+
+Its tests are `node --test crust-web/test/web.test.mjs`.
 
 ## Logging in automatically
 

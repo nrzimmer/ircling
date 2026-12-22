@@ -1,0 +1,440 @@
+// The page: connects the state to the elements.
+
+import { COMMANDS, run } from "./commands.js";
+import { Connection } from "./connection.js";
+import { Lines, element, fillText } from "./lines.js";
+import { State } from "./state.js";
+import { stripFormatting } from "./text.js";
+
+const TOKEN = "crust-token";
+const CURRENT = "crust-current";
+const KEYS = [
+  ["Enter", "Send. With Shift, starts another line"],
+  ["Tab", "Complete a nick"],
+  ["Up, Down", "What you sent before"],
+  ["Alt+Up, Alt+Down", "Previous and next conversation"],
+  ["Alt+A", "Next conversation with unread messages"],
+  ["Page Up, Page Down", "Move in the log"],
+  ["Click on a nick", "Address it. In the list of members, open a private conversation"],
+  ["F1", "Open this help"],
+];
+
+const $ = (id) => document.getElementById(id);
+const app = $("app");
+const input = $("input");
+/** With a mouse, the text field can have the focus without a keyboard covering the page */
+const hasMouse = matchMedia("(hover: hover) and (pointer: fine)");
+
+let raw = false;
+/** Why there is no connection to the daemon */
+let offline = "Connecting to the daemon...";
+let wasGreeted = false;
+const sent = [];
+let sentPosition = 0;
+
+const connection = new Connection(new URL("ws", location.href).href.replace(/^http/, "ws"), {
+  greeted(hello) {
+    offline = "";
+    wasGreeted = true;
+    state.greeted(hello);
+  },
+  event: (event) => state.event(event),
+  lost() {
+    offline = "No connection to the daemon. Trying again...";
+    // The browser doesn't tell why, and this is the likely reason the first time
+    if (!wasGreeted) offline += ` Is it running, with "${location.origin}" in its allowed_origins?`;
+    state.lost();
+  },
+  refused(message) {
+    localStorage.removeItem(TOKEN);
+    askToken(message);
+  },
+});
+
+const state = new State({
+  request: (request) => connection.request(request),
+  changed: schedule,
+  isWatching: () => isLooking() && lines.atEnd,
+});
+state.currentId = Number(localStorage.getItem(CURRENT)) || null;
+
+const lines = new Lines($("log"), $("lines"), schedule);
+
+const view = {
+  toggleRaw() {
+    raw = !raw;
+    schedule();
+  },
+  openHelp: () => $("help").showModal(),
+};
+
+/** The page is in front of the user, and not covered by a list. */
+function isLooking() {
+  return document.visibilityState === "visible" && document.hasFocus() && !app.matches(".show-side, .show-members");
+}
+
+// Drawing
+
+let isScheduled = false;
+
+/** Draws once after everything that is happening now. */
+function schedule() {
+  if (isScheduled) return;
+  isScheduled = true;
+  setTimeout(() => {
+    isScheduled = false;
+    draw();
+  });
+}
+
+let drawnId = null;
+
+function draw() {
+  if (app.hidden) return;
+  const chat = state.current;
+  if (chat && chat.info.id !== drawnId) {
+    // Each conversation has its own unfinished text
+    const old = state.chats.get(drawnId);
+    if (old) old.draft = input.value;
+    if (old || !input.value) input.value = chat.draft;
+    fitInput();
+    drawnId = chat.info.id;
+    localStorage.setItem(CURRENT, drawnId);
+  }
+  drawStatus(chat);
+  drawChats();
+  drawMembers(chat);
+  lines.update(chat, raw, state.status.nick);
+  $("older").textContent = chat?.loadingOlder || (chat?.syncing && !chat.loaded) ? "Loading..." : "";
+  if (isLooking() && lines.atEnd) state.seen();
+  if (lines.isNearStart()) state.older();
+  $("to-end").hidden = lines.atEnd;
+
+  const unread = [...state.chats.values()].reduce((sum, { info }) => sum + info.unread, 0);
+  const elsewhere = unread - (chat?.info.unread ?? 0);
+  $("elsewhere").hidden = elsewhere === 0;
+  $("elsewhere").textContent = elsewhere;
+  document.title = `${unread ? `(${unread}) ` : ""}${chat?.info.name ?? "crust"}`;
+}
+
+function drawStatus(chat) {
+  const { network, connection, problem, retry_at, nick } = state.status;
+  let text = "";
+  if (offline) text = offline;
+  else if (!network) text = "Not connected to a network. Use /connect";
+  else if (connection === "connecting") text = `Connecting to ${network}...`;
+  else if (connection !== "online") {
+    const seconds = Math.ceil((retry_at - Date.now()) / 1000);
+    text = `Disconnected from ${network}${problem ? `: ${stripFormatting(problem)}` : ""}`;
+    if (retry_at && seconds > 0) {
+      text += ` (trying again in ${seconds} s)`;
+      clearTimeout(drawStatus.timer);
+      drawStatus.timer = setTimeout(schedule, 1000);
+    }
+  } else if (chat?.info.kind === "channel" && !chat.info.joined) text = "You are not in this channel";
+  if (raw) text += `${text ? " | " : ""}Showing the lines as they were. /log goes back`;
+  if ($("status").textContent !== text) $("status").textContent = text;
+
+  $("name").textContent = chat?.info.name ?? "";
+  const topic = chat ? chat.info.topic || (chat.info.kind === "private" ? "Private conversation" : "") : "";
+  if ($("topic").dataset.text !== topic) {
+    $("topic").dataset.text = topic;
+    $("topic").replaceChildren();
+    fillText($("topic"), topic);
+  }
+  $("nick").textContent = nick ?? "";
+  $("leave").hidden = !chat;
+}
+
+let chatsShown = "";
+
+function drawChats() {
+  const list = state.list().map(({ info }) => ({
+    id: info.id,
+    name: info.name,
+    kind: info.kind,
+    unread: info.unread,
+    away: info.kind === "channel" && !info.joined,
+    current: info.id === state.currentId,
+  }));
+  const now = JSON.stringify(list);
+  // Making it again would lose the focus
+  if (now === chatsShown) return;
+  chatsShown = now;
+  const items = list.map(({ id, name, kind, unread, away, current }) => {
+    const item = element("li", kind);
+    item.classList.toggle("unread", unread > 0);
+    item.classList.toggle("away", away);
+    const button = element("button");
+    button.append(element("span", "name", name));
+    if (unread) button.append(element("span", "badge", unread > 999 ? "999+" : String(unread)));
+    if (current) button.setAttribute("aria-current", "true");
+    button.onclick = () => goTo(id);
+    item.append(button);
+    return item;
+  });
+  $("chats").replaceChildren(...items);
+}
+
+const RANKS = "~&@%+";
+let membersShown = "";
+
+function drawMembers(chat) {
+  app.classList.toggle("no-members", chat?.info.kind !== "channel");
+  const rank = (symbol) => (symbol && RANKS.includes(symbol) ? RANKS.indexOf(symbol) : RANKS.length);
+  const members = [...(chat?.members ?? [])].sort(
+    ([a, x], [b, y]) => rank(x) - rank(y) || a.localeCompare(b, undefined, { sensitivity: "base" }),
+  );
+  const now = JSON.stringify([chat?.info.id, members]);
+  if (now === membersShown) return;
+  membersShown = now;
+  $("count").textContent = `${members.length} ${members.length === 1 ? "member" : "members"}`;
+  const items = members.map(([nick, symbol]) => {
+    const item = element("li");
+    const button = element("button");
+    button.append(element("span", "symbol", symbol), element("span", "name", nick));
+    button.onclick = () => {
+      hideLists();
+      state.query(nick);
+    };
+    item.append(button);
+    return item;
+  });
+  $("nicks").replaceChildren(...items);
+}
+
+// Moving
+
+function goTo(id) {
+  hideLists();
+  state.show(id);
+  focusInput();
+}
+
+function step(count) {
+  const list = state.list();
+  const position = list.findIndex(({ info }) => info.id === state.currentId);
+  if (list.length) goTo(list[(position + count + list.length) % list.length].info.id);
+}
+
+function goToUnread() {
+  const list = state.list();
+  const position = list.findIndex(({ info }) => info.id === state.currentId);
+  const next = [...list.slice(position + 1), ...list.slice(0, position + 1)].find(({ info }) => info.unread > 0);
+  if (next) goTo(next.info.id);
+}
+
+function hideLists() {
+  app.classList.remove("show-side", "show-members");
+  schedule();
+}
+
+function focusInput() {
+  if (hasMouse.matches) input.focus();
+}
+
+$("show-side").onclick = () => app.classList.add("show-side");
+$("show-members").onclick = () => app.classList.add("show-members");
+$("shade").onclick = hideLists;
+$("topic").onclick = () => $("topic").classList.toggle("whole");
+$("to-end").onclick = () => {
+  lines.toEnd();
+  schedule();
+};
+$("lines").onclick = ({ target }) => {
+  const { nick } = target.dataset;
+  if (!nick) return;
+  const isStart = input.selectionStart === 0;
+  input.setRangeText(isStart ? `${nick}: ` : `${nick} `, input.selectionStart, input.selectionEnd, "end");
+  input.focus();
+  fitInput();
+};
+$("leave").onclick = async () => {
+  const chat = state.current;
+  if (!chat) return;
+  if (chat.info.joined) {
+    $("question").textContent = `Leave ${chat.info.name}? The log is kept.`;
+    if ((await ask($("confirm"))) !== "ok") return;
+  }
+  state.leave(chat.info.id);
+};
+
+addEventListener("keydown", (event) => {
+  if (app.hidden || document.querySelector("dialog[open]")) return;
+  const { key, altKey, ctrlKey, metaKey } = event;
+  const page = $("log").clientHeight * 0.9;
+  const keys = {
+    F1: view.openHelp,
+    Escape: hideLists,
+    PageUp: () => $("log").scrollBy(0, -page),
+    PageDown: () => $("log").scrollBy(0, page),
+  };
+  const altKeys = { ArrowUp: () => step(-1), ArrowDown: () => step(1), a: goToUnread };
+  const action = altKey ? altKeys[key] : !ctrlKey && !metaKey && keys[key];
+  if (!action) return;
+  event.preventDefault();
+  action();
+});
+
+// Writing
+
+function fitInput() {
+  input.style.height = "auto";
+  input.style.height = `${input.scrollHeight + 2}px`;
+}
+
+function send() {
+  const text = input.value;
+  if (!text.trim()) return;
+  // Stays there to be sent later
+  if (!state.connected) return state.note("Not connected to the daemon");
+  input.value = "";
+  fitInput();
+  sent.push(text);
+  sentPosition = sent.length;
+  lines.toEnd();
+  run(state, view, text);
+}
+
+function recall(step) {
+  const position = sentPosition + step;
+  if (position < 0 || position > sent.length) return;
+  sentPosition = position;
+  input.value = sent[position] ?? "";
+  fitInput();
+}
+
+let completion = null;
+
+/** Completes the nick before the cursor. Again, goes to the next one. */
+function complete() {
+  const end = input.selectionStart;
+  if (completion?.end !== end || completion.value !== input.value) {
+    const start = input.value.slice(0, end).search(/\S*$/);
+    const typed = input.value.slice(start, end).toLowerCase();
+    if (!typed) return;
+    const chat = state.current;
+    const nicks = chat?.info.kind === "private" ? [chat.info.name] : [...(chat?.members.keys() ?? [])];
+    // Who spoke last comes first
+    const spoke = new Map(chat?.lines.map((line) => [line.nick, line.seq]));
+    const found = nicks.filter((nick) => nick.toLowerCase().startsWith(typed));
+    found.sort((a, b) => (spoke.get(b) ?? 0) - (spoke.get(a) ?? 0) || a.localeCompare(b));
+    completion = { start, found, next: 0 };
+  }
+  const { start, found } = completion;
+  if (found.length === 0) return;
+  const nick = found[completion.next++ % found.length];
+  input.setRangeText(start === 0 ? `${nick}: ` : `${nick} `, start, end, "end");
+  Object.assign(completion, { end: input.selectionStart, value: input.value });
+}
+
+$("composer").onsubmit = (event) => {
+  event.preventDefault();
+  send();
+  input.focus();
+};
+input.oninput = fitInput;
+input.onkeydown = (event) => {
+  if (event.isComposing || event.altKey || event.ctrlKey) return;
+  const isRecalling = !input.value || input.value === sent[sentPosition];
+  if (event.key === "Enter" && !event.shiftKey) send();
+  else if (event.key === "Tab" && !event.shiftKey && input.value) complete();
+  else if (event.key === "ArrowUp" && isRecalling) recall(-1);
+  else if (event.key === "ArrowDown" && isRecalling) recall(1);
+  else return;
+  event.preventDefault();
+};
+
+// Dialogs
+
+/** Opens a dialog and resolves with the button used. */
+function ask(dialog) {
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true }));
+}
+
+$("open-new").onclick = async () => {
+  hideLists();
+  $("target").value = "";
+  // Enter would use the first button, which is the one to cancel
+  $("target").onkeydown = (event) => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    if ($("target").reportValidity()) $("new").close("ok");
+  };
+  const answer = await ask($("new"));
+  const target = $("target").value.trim();
+  if (answer !== "ok" || !target) return;
+  if (/^[#&+!]/.test(target)) state.join(...target.split(/\s+/, 2));
+  else state.query(target);
+};
+
+$("open-help").onclick = view.openHelp;
+$("help").addEventListener("close", () => {
+  if ($("help").returnValue !== "forget") return;
+  $("help").returnValue = "";
+  localStorage.removeItem(TOKEN);
+  localStorage.removeItem(CURRENT);
+  connection.stop();
+  // Without anything of the log in memory
+  location.reload();
+});
+
+function describeAll(list, pairs) {
+  for (const [term, description] of pairs) list.append(element("dt", "", term), element("dd", "", description));
+}
+describeAll($("keys"), KEYS);
+describeAll(
+  $("commands"),
+  COMMANDS.map(({ usage, description, names }) => {
+    const others = names.slice(1).map((name) => `/${name}`);
+    return [usage, others.length ? `${description}. Also ${others.join(", ")}` : description];
+  }),
+);
+
+// Connection
+
+function askToken(problem = "") {
+  app.hidden = true;
+  $("login").hidden = false;
+  $("login-problem").textContent = problem;
+  $("token").value = "";
+  $("token").focus();
+}
+
+function enter(token) {
+  $("login").hidden = true;
+  app.hidden = false;
+  connection.start(token);
+  schedule();
+  focusInput();
+}
+
+$("login").onsubmit = (event) => {
+  event.preventDefault();
+  const token = $("token").value.trim();
+  if (!token) return;
+  localStorage.setItem(TOKEN, token);
+  enter(token);
+};
+
+// Phones stop the page in the background, and the connection dies without telling
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") connection.check();
+  schedule();
+});
+addEventListener("pageshow", (event) => event.persisted && connection.check());
+addEventListener("online", () => connection.check());
+addEventListener("focus", schedule);
+
+// Safari puts the keyboard over the page instead of making it smaller
+visualViewport?.addEventListener("resize", () => {
+  if (visualViewport.scale !== 1) return;
+  document.documentElement.style.setProperty("--height", `${visualViewport.height}px`);
+  scrollTo(0, 0);
+});
+
+const token = localStorage.getItem(TOKEN);
+if (token) enter(token);
+else askToken();
