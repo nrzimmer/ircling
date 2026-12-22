@@ -224,7 +224,12 @@ fn connect(model: &mut Model, argument: &str) -> CommandResult {
 fn connect_quakenet(model: &mut Model, _: &str) -> CommandResult {
     match model.networks.iter().find(|network| network.name.eq_ignore_ascii_case("quakenet")).cloned() {
         Some(network) => model.connect(network),
-        None => return connect(model, "irc.quakenet.org 6667"),
+        None => model.connect(Network {
+            name: "QuakeNet".to_string(),
+            address: "irc.quakenet.org".to_string(),
+            port: 6667,
+            tls: false,
+        }),
     }
     Ok(Ran)
 }

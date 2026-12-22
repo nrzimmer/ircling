@@ -637,11 +637,11 @@ impl Model {
         } else {
             format!("#{first}")
         };
-        let network = self.status.network.clone();
+        let network = self.status.network.clone().unwrap_or_default();
         let known = self
             .chats
             .values()
-            .find(|chat| chat.info.joined && Some(&chat.info.network) == network.as_ref() && chat.info.name.eq_ignore_ascii_case(&name))
+            .find(|chat| chat.info.joined && chat.info.network.eq_ignore_ascii_case(&network) && chat.info.name.eq_ignore_ascii_case(&name))
             .map(|chat| chat.info.id);
         if let Some(id) = known {
             return self.show(id);
