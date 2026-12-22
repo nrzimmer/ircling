@@ -25,6 +25,17 @@ impl NickList {
         }
     }
 
+    /// The nick at this point of the screen.
+    pub fn at(&self, x: u16, y: u16) -> Option<&str> {
+        x.checked_sub(self.pos.x).filter(|x| *x < self.size.width)?;
+        let i = y.checked_sub(self.pos.y).filter(|y| *y < self.size.height)?;
+        let (_, text) = self.list.get(i as usize)?;
+        // After the symbol, or the space in its place
+        let mut chars = text.chars();
+        chars.next();
+        Some(chars.as_str())
+    }
+
     pub fn set(&mut self, list: Vec<(Color, String)>) {
         self.dirty |= self.list != list;
         self.list = list;

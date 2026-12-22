@@ -18,10 +18,19 @@ pub fn fit(text: &str, width: usize) -> String {
     result
 }
 
+/// The indent that [`wrap`] uses, since a narrow text has no room for it.
+pub fn fitting_indent(width: usize, indent: usize) -> usize {
+    if indent * 2 < width {
+        indent
+    } else {
+        0
+    }
+}
+
 /// Breaks the text in lines of up to `width` columns, at spaces if possible. The ones after the first start
 /// with `indent` spaces.
 pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
-    let indent = if indent * 2 < width { indent } else { 0 };
+    let indent = fitting_indent(width, indent);
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut used = 0;

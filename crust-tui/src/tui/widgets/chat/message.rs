@@ -118,6 +118,21 @@ impl ChatMessage {
         Some(message)
     }
 
+    /// The people in the text, in the order they appear in it.
+    pub fn nicks(&self) -> Vec<&str> {
+        let nicks: &[&String] = match self {
+            ChatMessage::FromUser { nick, .. } | ChatMessage::Action { nick, .. } | ChatMessage::Notice { nick, .. } => &[nick],
+            ChatMessage::Join { nick } | ChatMessage::Leave { nick, .. } | ChatMessage::Quit { nick, .. } => &[nick],
+            ChatMessage::Kick { nick, kicked_by, .. } => &[nick, kicked_by],
+            ChatMessage::Nick { old, new } => &[old, new],
+            ChatMessage::Mode { changed_by, .. } | ChatMessage::Topic { changed_by, .. } => &[changed_by],
+            _ => &[],
+        };
+        // Servers have a dot, which nicks can't have
+        let is_person = |nick: &&str| !nick.is_empty() && !nick.contains('.');
+        nicks.iter().map(|nick| nick.as_str()).filter(is_person).collect()
+    }
+
     /// Color and text, without control characters.
     pub fn render(&self) -> (Color, String) {
         let reason = |text: &str| if text.is_empty() { String::new() } else { format!(" ({text})") };

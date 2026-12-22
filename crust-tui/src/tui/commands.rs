@@ -316,6 +316,8 @@ fn raw(model: &mut Model, argument: &str) -> CommandResult {
 const KEYS: &[(&str, &str)] = &[
     ("F1", "Open or close this help. Esc also closes it"),
     ("Click", "Go to a conversation of the list"),
+    ("Double click", "On a nick, open a private conversation"),
+    ("Shift+click", "Open a link in the browser"),
     ("Alt+1 ... Alt+0", "Go to the conversation with this number"),
     ("Alt+Up, Alt+Down", "Previous and next conversation. Also Ctrl+P and Ctrl+N"),
     ("Alt+A", "Next conversation with unread messages"),

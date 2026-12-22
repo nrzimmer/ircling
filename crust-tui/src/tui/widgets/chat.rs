@@ -1,11 +1,12 @@
 use crate::model::Chat as ChatModel;
 use crate::tui::constants::{MIN_BUFFER_LIST_WIDTH, MIN_NICK_LIST_WIDTH};
+use crate::tui::links::{self, find_urls, locate, word_at, Mark, Target};
 use crate::tui::position::{Point, Size};
-use crate::tui::text::{fit, wrap};
+use crate::tui::text::{fit, fitting_indent, wrap};
 use crate::tui::traits::Draw;
 use crate::{impl_dirty, impl_resize};
 use crossterm::cursor::MoveTo;
-use crossterm::style::{Color, Print, Stylize};
+use crossterm::style::Color;
 use crossterm::QueueableCommand;
 use message::{local_time, ChatMessage};
 use std::io;
@@ -23,6 +24,7 @@ struct Row {
     key: (u64, usize, usize),
     color: Color,
     text: String,
+    marks: Vec<Mark>,
 }
 
 pub struct Chat {
@@ -101,6 +103,7 @@ impl Chat {
                     key: (i as u64, 0, part),
                     color: if is_title { Color::Yellow } else { Color::Reset },
                     text,
+                    marks: Vec::new(),
                 });
             }
         }
@@ -111,12 +114,64 @@ impl Chat {
     fn add(&mut self, key: (u64, usize, usize), time: Option<String>, message: &ChatMessage) {
         let (color, text) = message.render();
         let text = format!("{}{text}", time.unwrap_or_else(|| " ".repeat(TIME_WIDTH)));
-        for (i, text) in wrap(&text, self.size.width.max(1) as usize, TIME_WIDTH).into_iter().enumerate() {
+        let width = self.size.width.max(1) as usize;
+        let rows = wrap(&text, width, TIME_WIDTH);
+
+        let mut parts = Vec::new();
+        let mut start = TIME_WIDTH;
+        for nick in message.nicks() {
+            if let Some(i) = text[start..].find(nick) {
+                parts.push((start + i..start + i + nick.len(), Target::Nick(nick.into())));
+                start += i + nick.len();
+            }
+        }
+        for (i, part) in find_urls(&text).into_iter().enumerate() {
+            let id = format!("{}-{}-{}-{i}", key.0, key.1, key.2);
+            let url = text[part.clone()].into();
+            parts.push((part, Target::Url { id, url }));
+        }
+        let mut marks = vec![Vec::new(); rows.len()];
+        for (part, target) in parts {
+            for (row, columns) in locate(&text, &rows, fitting_indent(width, TIME_WIDTH), &part) {
+                let target = target.clone();
+                marks[row].push(Mark { columns, target });
+            }
+        }
+
+        for (i, (text, marks)) in rows.into_iter().zip(marks).enumerate() {
             self.rows.push(Row {
                 key: (key.0, key.1, key.2 + i),
                 color,
                 text,
+                marks,
             });
+        }
+    }
+
+    /// The row at this point of the screen and the column in it.
+    fn at(&self, x: u16, y: u16) -> Option<(&Row, usize)> {
+        let column = x.checked_sub(self.pos.x).filter(|column| *column < self.size.width)?;
+        let row = self.visible().get(y.checked_sub(self.pos.y)? as usize)?;
+        Some((row, column as usize))
+    }
+
+    /// The address at this point of the screen.
+    pub fn url_at(&self, x: u16, y: u16) -> Option<&str> {
+        let (row, column) = self.at(x, y)?;
+        row.marks.iter().find_map(|mark| match &mark.target {
+            Target::Url { url, .. } if mark.columns.contains(&column) => Some(&**url),
+            _ => None,
+        })
+    }
+
+    /// The nick at this point of the screen: of who did something, or a word that is one, as told by `is_nick`.
+    pub fn nick_at(&self, x: u16, y: u16, is_nick: impl Fn(&str) -> bool) -> Option<&str> {
+        let (row, column) = self.at(x, y)?;
+        let marked = row.marks.iter().find(|mark| mark.columns.contains(&column));
+        match marked.map(|mark| &mark.target) {
+            Some(Target::Nick(nick)) => Some(nick),
+            Some(Target::Url { .. }) => None,
+            None => word_at(&row.text, column).filter(|word| is_nick(word)),
         }
     }
 
@@ -178,9 +233,12 @@ impl Draw for Chat {
             self.dirty = false;
             let visible = self.visible();
             for i in 0..self.size.height {
-                let (color, text) = visible.get(i as usize).map_or((Color::Reset, ""), |row| (row.color, &row.text));
                 out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
-                out.queue(Print(fit(text, self.size.width as usize).with(color)))?;
+                let (color, text, marks) = match visible.get(i as usize) {
+                    Some(row) => (row.color, row.text.as_str(), row.marks.as_slice()),
+                    None => (Color::Reset, "", Default::default()),
+                };
+                links::draw(out, text, self.size.width as usize, color, marks)?;
             }
         }
         Ok(())
@@ -242,6 +300,28 @@ mod tests {
         }
         assert!(chat.is_at_bottom());
         assert_eq!(last_shown(&chat), 130);
+    }
+
+    #[test]
+    fn finds_what_was_clicked() {
+        let mut chat = Chat::new(60, 13);
+        chat.resize((10, 1).into(), (30, 10).into());
+        let mut model = model(1, 1);
+        let text = ":b!u@h PRIVMSG #c :a: see https://example.org/a/long/address/here";
+        model.lines.push(Line::new(2, 0, Direction::In, true, None, text.as_bytes()));
+        chat.set(Some(&model), false);
+        // Day, message 1, and in the third one: `00:00 <b> a: see `
+        let is_nick = |word: &str| word == "a";
+        let nick = |x, y| chat.nick_at(x, y, is_nick);
+        assert_eq!((nick(17, 2), nick(16, 2), nick(19, 2)), (Some("a"), None, None));
+        assert_eq!((nick(17, 3), nick(20, 3), nick(23, 3)), (Some("b"), Some("a"), None));
+        let url = Some("https://example.org/a/long/address/here");
+        let rows: Vec<_> = (1..11).filter(|y| chat.url_at(20, *y) == url).collect();
+        assert_eq!(rows, [4, 5], "{:?}", chat.rows.iter().map(|row| &row.text).collect::<Vec<_>>());
+        assert_eq!(
+            (chat.url_at(9, 4), chat.url_at(15, 4), chat.url_at(40, 4), chat.url_at(20, 0)),
+            (None, None, None, None)
+        );
     }
 
     #[test]

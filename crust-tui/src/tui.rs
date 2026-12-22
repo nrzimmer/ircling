@@ -20,10 +20,11 @@ use crust_proto::raw::strip_formatting;
 use crust_proto::{Connection, Kind};
 use std::io;
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod commands;
 mod constants;
+mod links;
 mod position;
 mod text;
 mod traits;
@@ -33,6 +34,8 @@ mod widgets;
 const MAX_AUTOMATIC: usize = 5000;
 
 const WHEEL_ROWS: usize = 3;
+/// The most time between the clicks of a double click
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 pub struct Window {
     buffer_list: BufferList,
@@ -54,6 +57,8 @@ pub struct Window {
     /// The conversation in `chat`
     shown: Option<u64>,
     raw: bool,
+    /// The last nick clicked, to know when it is a double click
+    clicked: Option<(Instant, String)>,
 }
 
 macro_rules! set_all_dirty {
@@ -89,6 +94,7 @@ impl Window {
             model,
             shown: None,
             raw: false,
+            clicked: None,
         };
         result.resize(width, height);
         result
@@ -283,9 +289,23 @@ impl Window {
             return Ok(());
         }
         match mouse.kind {
+            // Most terminals keep Shift for themselves, and open the links that were told to them
+            MouseEventKind::Down(MouseButton::Left) if mouse.modifiers.contains(KeyModifiers::SHIFT) => {
+                if let Some(Err(problem)) = self.url_at(mouse.column, mouse.row).map(links::open) {
+                    self.model.note(problem);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(i) = self.buffer_list.at(mouse.column, mouse.row) {
                     self.go_to(i)?;
+                }
+                let nick = self.nick_at(mouse.column, mouse.row).map(String::from);
+                match (nick, self.clicked.take()) {
+                    (Some(nick), Some((when, before))) if nick == before && when.elapsed() < DOUBLE_CLICK => {
+                        self.close_help();
+                        self.model.query(nick, None);
+                    }
+                    (nick, _) => self.clicked = nick.map(|nick| (Instant::now(), nick)),
                 }
             }
             MouseEventKind::ScrollUp => {
@@ -299,6 +319,21 @@ impl Window {
             _ => {}
         }
         Ok(())
+    }
+
+    fn url_at(&self, x: u16, y: u16) -> Option<&str> {
+        let chat = self.help.as_ref().unwrap_or(&self.chat);
+        chat.url_at(x, y).or_else(|| self.topic.url_at(x, y))
+    }
+
+    /// Someone else that is at this point of the screen, in the log or in the list.
+    fn nick_at(&self, x: u16, y: u16) -> Option<&str> {
+        let model = self.model.current()?;
+        let is_member = |word: &str| model.members.keys().any(|nick| nick.eq_ignore_ascii_case(word));
+        let in_chat = || self.chat.nick_at(x, y, is_member).filter(|_| self.help.is_none());
+        let nick = self.nicks.at(x, y).or_else(in_chat)?;
+        let is_own = self.model.status.nick.as_ref().is_some_and(|own| own.eq_ignore_ascii_case(nick));
+        (!is_own).then_some(nick)
     }
 
     fn open_help(&mut self) {
