@@ -8,24 +8,25 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 
 use stream::Stream;
 
-use log::Line;
+use crust_proto::raw::{decode, strip_formatting, RawMessage};
 
 pub use auth::{Auth, AuthMethod};
-pub use log::Log;
-pub use message::{ServerMessage, Source};
+pub use crust_proto::raw::Source;
+pub use crust_proto::Direction;
+pub use message::ServerMessage;
 pub use repliestypes::Replies;
 pub use state::{Channel, Member, ServerFeatures};
 
 mod auth;
-mod log;
 mod message;
+mod passwords;
 mod repliestypes;
 mod state;
 mod stream;
@@ -101,10 +102,43 @@ impl UserInfo {
     }
 }
 
+/// A line that was received or sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Traffic {
+    /// Milliseconds since 1970, in UTC
+    pub at: i64,
+    pub direction: Direction,
+    /// Without the line terminator, and with `***` in place of passwords we sent
+    pub bytes: Vec<u8>,
+    /// False if the connection ended in the middle of the line
+    pub complete: bool,
+    /// Our nick, in what we sent
+    pub sender: Option<String>,
+    pub affected: Affected,
+}
+
+/// The conversations that a line belongs to. If there are none, it is only between us and the server.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Affected {
+    pub channels: Vec<String>,
+    /// Private conversations, by the nick of the other side
+    pub private: Vec<String>,
+    /// Nicks whose private conversation is affected, but this is not a reason to start one
+    pub known: Vec<String>,
+}
+
 /// Something the user interface may want to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Connecting,
+    /// The connection is open, and what follows is its traffic.
+    Connected {
+        host: String,
+        port: u16,
+        tls: bool,
+    },
+    /// A line, reported before what it causes. Has even what is ignored or can't be handled.
+    Traffic(Traffic),
     /// The server accepted us. Lines requested before this were waiting for it.
     Registered {
         nick: String,
@@ -115,10 +149,6 @@ pub enum Event {
     },
     /// The automatic login failed. The connection goes on without it.
     AuthFailed {
-        reason: String,
-    },
-    /// The traffic is not being recorded. Reported once, until it works again.
-    LogFailed {
         reason: String,
     },
     /// The connection ended or could not be made.
@@ -140,19 +170,25 @@ impl fmt::Display for Event {
             Event::Connecting => write!(f, "Connecting..."),
             Event::Registered { nick } => write!(f, "Connected as {nick}"),
             Event::Authenticated { account } => write!(f, "Logged in as {account}"),
-            Event::AuthFailed { reason } => write!(f, "Login failed: {}", message::strip_formatting(reason)),
-            Event::LogFailed { reason } => write!(f, "Failed to write the log: {reason}"),
-            Event::Disconnected { reason } => write!(f, "Disconnected: {}", message::strip_formatting(reason)),
+            Event::AuthFailed { reason } => write!(f, "Login failed: {}", strip_formatting(reason)),
+            Event::Connected { host, port, .. } => write!(f, "Connected to {host}:{port}"),
+            Event::Traffic(traffic) => write!(f, "{}", strip_formatting(&decode(&traffic.bytes))),
+            Event::Disconnected { reason } => write!(f, "Disconnected: {}", strip_formatting(reason)),
             Event::Message { message, .. } => message.fmt(f),
         }
     }
+}
+
+struct Received {
+    bytes: Vec<u8>,
+    complete: bool,
 }
 
 struct Link {
     stream: Stream,
     input: Vec<u8>,
     output: Vec<u8>,
-    /// Lines put in `output` and not yet in the log
+    /// Lines put in `output` and not yet reported
     sent: Vec<String>,
     last_received: Instant,
     ping_sent: Option<Instant>,
@@ -199,7 +235,7 @@ impl Link {
     }
 
     /// Reads what is available. The lines are valid even when there is a reason to disconnect.
-    fn read_lines(&mut self) -> (Vec<Line>, Option<String>) {
+    fn read_lines(&mut self) -> (Vec<Received>, Option<String>) {
         let mut chunk = [0u8; 4096];
         let mut lines = Vec::new();
         // Limited, so that a fast server can't hold the caller here
@@ -217,7 +253,7 @@ impl Link {
                         if bytes.last() == Some(&b'\r') {
                             bytes.pop();
                         }
-                        lines.push(Line { bytes, complete: true });
+                        lines.push(Received { bytes, complete: true });
                     }
                     if self.input.len() > MAX_PENDING_INPUT {
                         return (lines, Some("Line too long received from the server".to_string()));
@@ -273,8 +309,6 @@ pub struct Client {
     tls_config: Option<Arc<ClientConfig>>,
     /// Accounts by host name
     auths: BTreeMap<String, Auth>,
-    log: Option<Log>,
-    log_failing: bool,
 
     // Everything below belongs to the current connection
     server: (String, u16),
@@ -306,8 +340,6 @@ impl Client {
             password: None,
             tls_config: None,
             auths: BTreeMap::new(),
-            log: None,
-            log_failing: false,
             server: Default::default(),
             user_host: None,
             nick_attempts: 0,
@@ -334,11 +366,6 @@ impl Client {
     /// Replaces the default TLS configuration, for example to trust a private authority.
     pub fn set_tls_config(&mut self, config: Option<Arc<ClientConfig>>) {
         self.tls_config = config;
-    }
-
-    /// Records all the traffic from now on, except for passwords.
-    pub fn set_log(&mut self, log: Log) {
-        self.log = Some(log);
     }
 
     /// Logs in automatically whenever we connect to `host`.
@@ -427,16 +454,8 @@ impl Client {
         if let Connection::Open(link) = &mut self.connection {
             let (lines, reason) = link.read_lines();
             end = reason.or_else(|| link.check_timeouts());
-            // Before anything else, so that it has even what we ignore or can't handle
-            if !lines.is_empty() {
-                self.write_log(|log| log.received(&lines));
-            }
             for line in lines {
-                let line = decode(&line.bytes);
-                let line = line.trim_end_matches('\r');
-                if !line.is_empty() {
-                    self.handle(ServerMessage::parse(line));
-                }
+                self.receive(line, now());
             }
         }
 
@@ -444,7 +463,7 @@ impl Client {
             self.finish_login(Err("No answer".to_string()));
         }
         self.release_queue();
-        self.log_sent();
+        self.report_sent();
         if let (None, Connection::Open(link)) = (&end, &mut self.connection) {
             end = link.flush().err().map(|e| e.to_string());
         }
@@ -455,16 +474,38 @@ impl Client {
         std::mem::take(&mut self.events)
     }
 
-    fn write_log(&mut self, write: impl FnOnce(&mut Log) -> rusqlite::Result<()>) {
-        let Some(log) = &mut self.log else { return };
-        match write(log) {
-            Ok(()) => self.log_failing = false,
-            Err(e) => {
-                if !std::mem::replace(&mut self.log_failing, true) {
-                    self.events.push(Event::LogFailed { reason: e.to_string() });
-                }
-            }
-        }
+    /// Handles a received line. It is reported before its consequences, but with the conversations
+    /// that only handling it can tell.
+    fn receive(&mut self, line: Received, at: i64) {
+        let position = self.events.len();
+        let text = decode(&line.bytes);
+        let text = text.trim_end_matches('\r');
+        let affected = if line.complete && !text.is_empty() {
+            self.handle(ServerMessage::parse(text))
+        } else {
+            Affected::default()
+        };
+        let traffic = Traffic {
+            at,
+            direction: Direction::In,
+            bytes: line.bytes,
+            complete: line.complete,
+            sender: None,
+            affected,
+        };
+        self.events.insert(position, Event::Traffic(traffic));
+    }
+
+    /// Follows traffic recorded in the past, without a connection, and returns what it affected.
+    pub fn replay(&mut self, direction: Direction, bytes: &[u8]) -> Affected {
+        let text = decode(bytes);
+        let affected = match direction {
+            Direction::In if text.is_empty() => Affected::default(),
+            Direction::In => self.handle(ServerMessage::parse(&text)),
+            Direction::Out => self.affected_by_sent(&text),
+        };
+        self.events.clear();
+        affected
     }
 
     fn finish_connecting(&mut self) {
@@ -494,14 +535,21 @@ impl Client {
                 let tls = link.stream.is_tls();
                 self.connection = Connection::Open(link);
                 let (host, port) = self.server.clone();
-                self.write_log(|log| log.connected(&host, port, tls));
+                self.events.push(Event::Connected { host, port, tls });
             }
             Err(e) => self.disconnected(e.to_string()),
         }
     }
 
     fn disconnected(&mut self, reason: String) {
-        self.log_end(&reason);
+        self.report_sent();
+        if let Connection::Open(link) = &mut self.connection {
+            // What came of an unfinished line
+            let bytes = std::mem::take(&mut link.input);
+            if !bytes.is_empty() {
+                self.receive(Received { bytes, complete: false }, now());
+            }
+        }
         self.connection = Connection::Disconnected;
         self.registered = false;
         self.login = None;
@@ -510,26 +558,49 @@ impl Client {
         self.events.push(Event::Disconnected { reason });
     }
 
-    fn log_sent(&mut self) {
-        if let Connection::Open(link) = &mut self.connection {
-            let lines = std::mem::take(&mut link.sent);
-            if !lines.is_empty() {
-                let nick = self.nick.clone();
-                self.write_log(|log| log.sent(&nick, &lines));
-            }
+    fn report_sent(&mut self) {
+        let Connection::Open(link) = &mut self.connection else { return };
+        for line in std::mem::take(&mut link.sent) {
+            let traffic = Traffic {
+                at: now(),
+                direction: Direction::Out,
+                affected: self.affected_by_sent(&line),
+                bytes: passwords::hide(&line).into_bytes(),
+                complete: true,
+                sender: Some(self.nick.clone()),
+            };
+            self.events.push(Event::Traffic(traffic));
         }
     }
 
-    /// Records the end of the connection and what was received of an unfinished line.
-    fn log_end(&mut self, reason: &str) {
-        self.log_sent();
-        if let Connection::Open(link) = &mut self.connection {
-            let bytes = std::mem::take(&mut link.input);
-            if !bytes.is_empty() {
-                self.write_log(|log| log.received(&[Line { bytes, complete: false }]));
+    fn affected_by_sent(&self, line: &str) -> Affected {
+        let mut affected = Affected::default();
+        match ServerMessage::parse(line) {
+            ServerMessage::PrivMsg { dest, .. } | ServerMessage::Action { dest, .. } => {
+                for dest in dest.split(',') {
+                    if let Some(channel) = self.features.channel_of(dest) {
+                        affected.channels.push(channel.to_string());
+                    } else if let Some((nick, _)) = dest.split_once('@') {
+                        // The full address of a service, as in the automatic login
+                        affected.known.push(nick.to_string());
+                    } else {
+                        affected.private.push(dest.to_string());
+                    }
+                }
             }
-            self.write_log(|log| log.disconnected(reason));
+            ServerMessage::Notice { dest, .. } | ServerMessage::Ctcp { dest, .. } | ServerMessage::CtcpReply { dest, .. } => {
+                affected.channels = self.joined(&dest);
+                affected.known.push(dest);
+            }
+            _ => {
+                // Commands about a channel, which may lack what makes sense only in what we receive
+                let Some(message) = RawMessage::parse(line) else { return affected };
+                if let ("MODE" | "PART" | "KICK" | "TOPIC" | "NAMES" | "WHO", [channels, ..]) = (message.command.as_str(), message.params.as_slice()) {
+                    affected.channels = channels.split(',').flat_map(|channel| self.joined(channel)).collect();
+                }
+            }
         }
+        affected
     }
 
     // Sending
@@ -736,18 +807,19 @@ impl Client {
     }
 
     /// Updates the state and reports the message.
-    fn handle(&mut self, message: ServerMessage) {
+    fn handle(&mut self, message: ServerMessage) -> Affected {
         let features = self.features.clone();
         let mut channels = Vec::new();
+        let (private, known) = self.nicks_affected(&message);
 
         match &message {
             ServerMessage::Ping { token } => {
                 self.send_now(&format!("PONG :{token}"));
-                return;
+                return Affected::default();
             }
             ServerMessage::Cap { subcommand, params } => {
                 self.handle_cap(subcommand, params);
-                return;
+                return Affected::default();
             }
             ServerMessage::Authenticate { data } => {
                 if data == "+" && self.login_is(&Login::SaslAccepted) {
@@ -756,11 +828,11 @@ impl Client {
                         self.send_now(&line);
                     }
                 }
-                return;
+                return Affected::default();
             }
-            ServerMessage::Notice { from, message, .. } if auth::is_q(from) && self.handle_q(message) => return,
+            ServerMessage::Notice { from, message, .. } if auth::is_q(from) && self.handle_q(message) => return Affected { known, ..Default::default() },
             // Only answers our own keepalive
-            ServerMessage::Pong { .. } => return,
+            ServerMessage::Pong { .. } => return Affected::default(),
             ServerMessage::PrivMsg { dest, .. }
             | ServerMessage::Action { dest, .. }
             | ServerMessage::Notice { dest, .. }
@@ -829,7 +901,34 @@ impl Client {
             ServerMessage::Invite { .. } | ServerMessage::Error { .. } | ServerMessage::Misc { .. } => {}
         }
 
-        self.events.push(Event::Message { message, channels });
+        self.events.push(Event::Message {
+            message,
+            channels: channels.clone(),
+        });
+        Affected { channels, private, known }
+    }
+
+    /// The nicks whose private conversation a message starts or continues, and the ones where it only
+    /// matters if there is already a conversation.
+    fn nicks_affected(&self, message: &ServerMessage) -> (Vec<String>, Vec<String>) {
+        match message {
+            // From a user and not to a channel
+            ServerMessage::PrivMsg { from, dest, .. } | ServerMessage::Action { from, dest, .. }
+                if from.user.is_some() && self.features.channel_of(dest).is_none() =>
+            {
+                (vec![from.nick.clone()], vec![])
+            }
+            ServerMessage::Notice { from, dest, .. } | ServerMessage::Ctcp { from, dest, .. } | ServerMessage::CtcpReply { from, dest, .. }
+                if self.features.channel_of(dest).is_none() =>
+            {
+                (vec![], vec![from.nick.clone()])
+            }
+            ServerMessage::Quit { who, .. } => (vec![], vec![who.nick.clone()]),
+            ServerMessage::Nick { who, new_nick } => (vec![], vec![who.nick.clone(), new_nick.clone()]),
+            // The nick is away or doesn't exist
+            ServerMessage::Numeric { number: 301 | 401, params, .. } => (vec![], params.get(1).cloned().into_iter().collect()),
+            _ => (vec![], vec![]),
+        }
     }
 
     fn left(&mut self, channel: &str, nick: &str) {
@@ -1003,7 +1102,7 @@ impl Client {
 
     fn answer_ctcp(&mut self, nick: &str, command: &str, args: &str) {
         let answer = match command {
-            "VERSION" => concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")),
+            "VERSION" => concat!("crust ", env!("CARGO_PKG_VERSION")),
             "PING" => args,
             _ => return,
         };
@@ -1020,16 +1119,11 @@ impl Drop for Client {
         if let Connection::Open(link) = &mut self.connection {
             let _ = link.flush();
         }
-        self.log_end("Client closed");
     }
 }
 
-/// IRC doesn't define an encoding. What is not UTF-8 is most likely Latin-1.
-fn decode(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
-        Err(_) => bytes.iter().map(|b| *b as char).collect(),
-    }
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as i64)
 }
 
 /// Checks a parameter that can't be the last one in a line.

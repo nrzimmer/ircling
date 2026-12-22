@@ -1,0 +1,12 @@
+# Copy to ~/.config/systemd/user/ and run: systemctl --user enable --now crustd
+# On a server, also run `loginctl enable-linger`, or it stops when you log out.
+[Unit]
+Description=Crust IRC daemon
+
+[Service]
+ExecStart=%h/.cargo/bin/crustd
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

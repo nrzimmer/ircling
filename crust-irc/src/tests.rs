@@ -1,7 +1,7 @@
 //! The client against a scripted server on the loopback interface.
 
 use std::io::{BufRead, BufReader};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -166,7 +166,8 @@ fn sends_and_echoes_messages() {
     let (mut client, mut server) = joined();
     client.send_message("#chan", "one\ntwo").unwrap();
     client.send_action("#chan", "waves").unwrap();
-    let events = client.poll();
+    let mut events = client.poll();
+    events.retain(|event| matches!(event, Event::Message { .. }));
     assert_eq!(events.len(), 3);
     assert_eq!(events[0].to_string(), "[#chan] <me> one");
     assert!(matches!(&events[2], Event::Message { message: ServerMessage::Action { .. }, channels } if channels == &["#chan"]));
@@ -238,12 +239,6 @@ fn splits_long_texts() {
     assert_eq!(split_text("ááá", 3), ["á", "á", "á"]);
     assert_eq!(split_text("á", 1), ["á"]);
     assert!(split_text("", 10).is_empty());
-}
-
-#[test]
-fn decodes_latin1() {
-    assert_eq!(decode(b"ol\xe1"), "olá");
-    assert_eq!(decode("olá".as_bytes()), "olá");
 }
 
 /// Two clients on a real server: `CRUST_TEST_SERVER=host:port cargo test real_server -- --ignored`
@@ -555,103 +550,101 @@ fn real_sasl() {
     assert!(events.iter().any(|e| matches!(e, Event::AuthFailed { .. })), "{events:#?}");
 }
 
-fn temp_folder(name: &str) -> std::path::PathBuf {
-    let folder = std::env::temp_dir().join(format!("crust-test-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    folder
+/// The lines reported, as (direction, text, complete, affected).
+fn traffic(events: &[Event]) -> Vec<(Direction, String, bool, Affected)> {
+    let lines = events.iter().filter_map(|event| match event {
+        Event::Traffic(traffic) => Some(traffic),
+        _ => None,
+    });
+    lines.map(|t| (t.direction, decode(&t.bytes), t.complete, t.affected.clone())).collect()
+}
+
+fn affected(channels: &[&str], private: &[&str], known: &[&str]) -> Affected {
+    let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    Affected {
+        channels: list(channels),
+        private: list(private),
+        known: list(known),
+    }
 }
 
 #[test]
-fn logs_all_the_traffic() {
-    let folder = temp_folder("log");
-    let path = folder.join("log.db");
+fn reports_all_the_traffic() {
     let mut client = new_client(&[]);
-    client.set_log(Log::open(&path).unwrap());
     client.set_password(Some("secret".into())).unwrap();
     let mut server = accept(&mut client);
     server.expect(&mut client, "PASS :secret");
     server.expect(&mut client, "NICK me");
     server.expect(&mut client, "USER user 0 * :Real Name");
-    client.set_password(None).unwrap();
-    server.send("PING :1\n\n:srv CAP * LS :x\n:broken\n:srv 001 me :Welcome\n:a!u@h PRIVMSG me :hi\nunfinished");
+    server.send("PING :1\n\n:srv CAP * LS :x\n:broken\n:srv 001 me :Welcome\n");
     server.expect(&mut client, "PONG :1");
     client.send_message("friend", "hello").unwrap();
     client.send_message("NickServ", "IDENTIFY secret").unwrap();
     server.expect(&mut client, "PRIVMSG friend :hello");
     server.expect(&mut client, "PRIVMSG NickServ :IDENTIFY secret");
+    server.send("unfinished");
     drop(server);
-    poll_until(&mut client, |c, _| !c.is_connected());
+    let events = poll_until(&mut client, |c, _| !c.is_connected());
 
-    // The same file again, now closed by us
-    let mut server = connect(&mut client);
-    server.send("NOTICE * :again\n");
-    poll_until(&mut client, |_, events| events.iter().any(|e| e.to_string().contains("again")));
-    drop(client);
-
-    // Opening an existing log keeps what it has
-    drop(Log::open(&path).unwrap());
-    let db = rusqlite::Connection::open(&path).unwrap();
-    let mut query = db
-        .prepare("SELECT connection_id, line, complete FROM lines WHERE direction = 'in' ORDER BY id")
-        .unwrap();
-    let rows: Vec<(i64, String, bool)> = query
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .map(|row| row.unwrap())
-        .collect();
-    let mut query = db
-        .prepare("SELECT line, nick FROM lines WHERE direction = 'out' AND connection_id = 1 ORDER BY id")
-        .unwrap();
-    let sent: Vec<(String, String)> = query
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .map(|row| row.unwrap())
-        .collect();
-    let last: String = db.query_row("SELECT line FROM lines ORDER BY id DESC LIMIT 1", [], |row| row.get(0)).unwrap();
-    let mut query = db
-        .prepare("SELECT reason FROM connections WHERE disconnected_at >= connected_at ORDER BY id")
-        .unwrap();
-    let reasons: Vec<String> = query.query_map([], |row| row.get(0)).unwrap().map(|row| row.unwrap()).collect();
-    std::fs::remove_dir_all(&folder).unwrap();
-
+    assert!(matches!(&events[1], Event::Connected { host, tls: false, .. } if host == "127.0.0.1"));
+    let none = Affected::default();
     let expected = [
-        (1, "PING :1", true),
-        (1, "", true),
-        (1, ":srv CAP * LS :x", true),
-        (1, ":broken", true),
-        (1, ":srv 001 me :Welcome", true),
-        (1, ":a!u@h PRIVMSG me :hi", true),
-        (1, "unfinished", false),
-        (2, "NOTICE * :again", true),
+        (Direction::Out, "PASS ***", true, none.clone()),
+        (Direction::Out, "NICK me", true, none.clone()),
+        (Direction::Out, "USER user 0 * :Real Name", true, none.clone()),
+        (Direction::In, "PING :1", true, none.clone()),
+        (Direction::In, "", true, none.clone()),
+        (Direction::In, ":srv CAP * LS :x", true, none.clone()),
+        (Direction::In, ":broken", true, none.clone()),
+        (Direction::In, ":srv 001 me :Welcome", true, none.clone()),
+        (Direction::Out, "PONG :1", true, none.clone()),
+        (Direction::Out, "PRIVMSG friend :hello", true, affected(&[], &["friend"], &[])),
+        (Direction::Out, "PRIVMSG NickServ :IDENTIFY ***", true, affected(&[], &["NickServ"], &[])),
+        (Direction::In, "unfinished", false, none),
     ];
-    assert_eq!(rows, expected.map(|(id, line, complete)| (id, line.to_string(), complete)));
-    let expected = [
-        "PASS ***",
-        "NICK me",
-        "USER user 0 * :Real Name",
-        "PONG :1",
-        "PRIVMSG friend :hello",
-        "PRIVMSG NickServ :IDENTIFY ***",
-    ];
-    assert_eq!(sent, expected.map(|line| (line.to_string(), "me".to_string())));
-    assert_eq!(last, "QUIT");
-    assert_eq!(reasons, ["Connection closed by the server", "Client closed"]);
+    let lines = traffic(&events);
+    // The server may be read in several times, which changes when PONG goes out
+    let sort = |mut lines: Vec<(Direction, String, bool, Affected)>| {
+        lines.sort_by_key(|line| line.1.clone());
+        lines
+    };
+    assert_eq!(
+        sort(lines),
+        sort(expected.map(|(d, text, complete, a)| (d, text.to_string(), complete, a)).to_vec())
+    );
+    assert!(matches!(events.last(), Some(Event::Disconnected { .. })));
 }
 
 #[test]
-fn keeps_working_when_the_log_fails() {
-    let folder = temp_folder("badlog");
-    let path = folder.join("log.db");
-    let mut client = new_client(&[]);
-    client.set_log(Log::open(&path).unwrap());
-    let mut server = connect(&mut client);
-    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP TABLE lines").unwrap();
-    server.send("NOTICE * :one\n");
-    let mut events = poll_until(&mut client, |_, events| events.iter().any(|e| e.to_string().contains("one")));
-    // Having nothing to write is not a success
-    client.poll();
-    server.send("NOTICE * :two\n");
-    events.extend(poll_until(&mut client, |_, events| events.iter().any(|e| e.to_string().contains("two"))));
-    assert_eq!(events.iter().filter(|e| matches!(e, Event::LogFailed { .. })).count(), 1);
-    std::fs::remove_dir_all(&folder).unwrap();
+fn tells_the_conversations_of_each_line() {
+    let (mut client, _server) = joined();
+    let chan = affected(&["#chan"], &[], &[]);
+    for line in ["MODE #chan", "PART #chan,#other :bye", "TOPIC #chan :new"] {
+        assert_eq!(client.replay(Direction::Out, line.as_bytes()), chan, "{line}");
+    }
+    for (line, expected) in [
+        (":a!u@h PRIVMSG #chan :hi", chan.clone()),
+        (":a!u@h PRIVMSG @#chan :hi", chan.clone()),
+        (":a!u@h PRIVMSG me :hi", affected(&[], &["a"], &[])),
+        (":a!u@h PRIVMSG me :\x01ACTION waves\x01", affected(&[], &["a"], &[])),
+        (":a!u@h PRIVMSG me :\x01VERSION\x01", affected(&[], &[], &["a"])),
+        (":NickServ!s@h NOTICE me :hi", affected(&[], &[], &["NickServ"])),
+        (":srv PRIVMSG me :hi", affected(&[], &[], &[])),
+        (":Op!u@h NICK Boss", affected(&["#chan"], &[], &["Op", "Boss"])),
+        (":Boss!u@h QUIT :bye", affected(&["#chan"], &[], &["Boss"])),
+        (":srv 332 me #chan :topic", chan.clone()),
+        (":srv 401 me ghost :No such nick", affected(&[], &[], &["ghost"])),
+        (":srv 372 me :motd", affected(&[], &[], &[])),
+        (":me!u@h PART #chan", chan.clone()),
+        (":srv 332 me #chan :topic", affected(&[], &[], &[])),
+    ] {
+        assert_eq!(client.replay(Direction::In, line.as_bytes()), expected, "{line}");
+    }
+    for (line, expected) in [
+        ("PRIVMSG #a,b :hi", affected(&["#a"], &["b"], &[])),
+        ("PRIVMSG Q@CServe.quakenet.org :CHALLENGE", affected(&[], &[], &["Q"])),
+        ("JOIN #new", affected(&[], &[], &[])),
+    ] {
+        assert_eq!(client.replay(Direction::Out, line.as_bytes()), expected, "{line}");
+    }
 }

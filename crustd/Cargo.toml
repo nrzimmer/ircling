@@ -1,0 +1,17 @@
+[package]
+name = "crustd"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+crust-irc = { path = "../crust-irc" }
+crust-proto = { path = "../crust-proto" }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0.194", features = ["derive"] }
+serde_json = "1.0.110"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tungstenite = "0.28"

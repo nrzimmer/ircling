@@ -1,0 +1,493 @@
+//! The whole daemon, between a scripted IRC server and real clients.
+
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::Command as Process;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+
+use crust_proto::{Checksum, Command, Connection, Conversation, ErrorCode, Event, Hello, Kind, Log, Message, Network, Range, Request, Response, VERSION};
+use crustd::Daemon;
+use tungstenite::client::IntoClientRequest;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message as Frame, WebSocket};
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+
+/// A temporary folder with the files of a daemon.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(irc_port: u16, max_lines: u64) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("crustd-test-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir_all(&folder).unwrap();
+        let config = serde_json::json!({
+            "user": {"nicknames": ["me"], "username": "user", "realname": "Real Name"},
+            "servers": [{"name": "Net", "address": "127.0.0.1", "port": irc_port}],
+            "listen": "127.0.0.1:0",
+            "max_lines": max_lines,
+        });
+        fs::write(folder.join("config"), config.to_string()).unwrap();
+        Self(folder)
+    }
+
+    fn start(&self) -> Daemon {
+        Daemon::start(self.0.join("config"), &self.0).unwrap()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Irc(BufReader<TcpStream>);
+
+impl Irc {
+    fn accept(listener: &TcpListener) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(2)),
+                Err(e) => panic!("no connection from the daemon: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut irc = Self(BufReader::new(stream));
+        irc.expect("NICK me");
+        irc.expect("USER user 0 * :Real Name");
+        irc
+    }
+
+    fn send(&mut self, text: &str) {
+        self.0.get_mut().write_all(text.replace('\n', "\r\n").as_bytes()).unwrap();
+    }
+
+    #[track_caller]
+    fn expect(&mut self, expected: &str) {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), expected);
+    }
+
+    fn welcome(&mut self) {
+        self.send(":srv 001 me :Welcome\n:srv 005 me PREFIX=(ov)@+ CHANTYPES=# :are supported\n");
+    }
+
+    fn accept_join(&mut self, channel: &str) {
+        self.expect(&format!("JOIN {channel}"));
+        self.send(&format!(
+            ":me!u@h JOIN {channel}\n:srv 332 me {channel} :Topic\n:srv 353 me = {channel} :me @op\n:srv 366 me {channel} :End\n"
+        ));
+        self.expect(&format!("MODE {channel}"));
+        self.send(&format!(":srv 324 me {channel} +nt\n"));
+    }
+}
+
+struct Client {
+    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    events: Vec<Event>,
+}
+
+impl Client {
+    fn open(daemon: &Daemon) -> Self {
+        let (socket, _) = tungstenite::connect(format!("ws://{}/ws", daemon.address)).unwrap();
+        if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        }
+        Self {
+            socket,
+            next_id: 1,
+            events: Vec::new(),
+        }
+    }
+
+    fn connect(daemon: &Daemon) -> (Self, Hello) {
+        let mut client = Self::open(daemon);
+        let command = Command::Hello {
+            version: VERSION,
+            token: daemon.token.clone(),
+        };
+        match client.request(command) {
+            Ok(Response::Hello(hello)) => (client, hello),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn receive(&mut self) -> Message {
+        loop {
+            match self.socket.read().unwrap() {
+                Frame::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Frame::Close(_) => panic!("closed by the daemon"),
+                _ => {}
+            }
+        }
+    }
+
+    fn request(&mut self, request: Command) -> Result<Response, ErrorCode> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let text = serde_json::to_string(&Request { id, request }).unwrap();
+        self.socket.send(Frame::text(text)).unwrap();
+        loop {
+            match self.receive() {
+                Message::Response { id: answered, response } if answered == id => return Ok(response),
+                Message::Error { id: answered, code, .. } if answered == Some(id) => return Err(code),
+                Message::Event { event } => self.events.push(event),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Reads events until one that satisfies the condition, and returns it.
+    #[track_caller]
+    fn wait<T>(&mut self, find: impl Fn(&Event) -> Option<T>) -> T {
+        loop {
+            while !self.events.is_empty() {
+                if let Some(found) = find(&self.events.remove(0)) {
+                    return found;
+                }
+            }
+            match self.receive() {
+                Message::Event { event } => self.events.push(event),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn wait_text(&mut self, text: &str) -> u64 {
+        self.wait(|event| match event {
+            Event::Lines { conversation, lines } if lines.iter().any(|line| line.text.contains(text)) => Some(*conversation),
+            _ => None,
+        })
+    }
+
+    #[track_caller]
+    fn wait_conversation(&mut self, condition: impl Fn(&Conversation) -> bool) -> Conversation {
+        self.wait(|event| match event {
+            Event::Conversation { conversation } if condition(conversation) => Some(conversation.clone()),
+            _ => None,
+        })
+    }
+
+    fn log(&mut self, conversation: u64, range: Range, limit: Option<u64>) -> Log {
+        match self.request(Command::Log { conversation, range, limit }) {
+            Ok(Response::Log(log)) => log,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn listener() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+/// A daemon in `#chan`, with a client.
+fn joined(home: &Home, listener: &TcpListener) -> (Daemon, Irc, Client, u64) {
+    let daemon = home.start();
+    let (mut client, _) = Client::connect(&daemon);
+    client.request(Command::Connect { network: "net".into() }).unwrap();
+    let mut irc = Irc::accept(listener);
+    irc.welcome();
+    let join = Command::Join {
+        channel: "chan".into(),
+        key: None,
+    };
+    client.request(join).unwrap();
+    irc.accept_join("#chan");
+    let channel = client.wait_conversation(|c| c.name == "#chan" && c.modes == "+nt");
+    (daemon, irc, client, channel.id)
+}
+
+#[test]
+fn relays_everything_to_every_client() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    let (daemon, mut irc, mut first, chan) = joined(&home, &listener);
+
+    let (mut second, hello) = Client::connect(&daemon);
+    assert_eq!(hello.status.connection, Connection::Online);
+    assert_eq!(hello.status.nick.as_deref(), Some("me"));
+    let channel = hello.conversations.iter().find(|c| c.id == chan).unwrap();
+    assert_eq!((channel.topic.as_str(), channel.joined, channel.kind), ("Topic", true, Kind::Channel));
+    let members: Vec<_> = hello.members[0].set.iter().map(|m| (m.nick.as_str(), m.symbol)).collect();
+    assert_eq!(members, [("me", None), ("op", Some('@'))]);
+    assert!(hello.conversations.iter().any(|c| c.kind == Kind::Server && c.name == "Net"));
+
+    let send = |conversation, text: &str| Command::Send {
+        conversation,
+        text: text.into(),
+        action: false,
+    };
+    second.request(send(chan, "hello")).unwrap();
+    irc.expect("PRIVMSG #chan :hello");
+    irc.send(":op!u@h PRIVMSG me :psst\n:op!u@h NICK boss\n");
+    for client in [&mut first, &mut second] {
+        assert_eq!(client.wait_text("PRIVMSG #chan :hello"), chan);
+        let private = client.wait_conversation(|c| c.kind == Kind::Private);
+        assert_eq!(private.name, "op");
+        let (set, removed) = client.wait(|event| match event {
+            Event::Members(members) => Some((members.set.clone(), members.removed.clone())),
+            _ => None,
+        });
+        assert_eq!((set[0].nick.as_str(), set[0].symbol, removed), ("boss", Some('@'), vec!["op".to_string()]));
+    }
+
+    // Read marks are shared
+    let last = first.log(chan, Range::Since(0), None).lines.last().unwrap().seq;
+    first.request(Command::MarkRead { conversation: chan, seq: last }).unwrap();
+    let read = second.wait(|event| match event {
+        Event::Read { conversation, seq } if *conversation == chan => Some(*seq),
+        _ => None,
+    });
+    assert_eq!(read, last);
+
+    // The server conversation has nobody to talk to, and errors say why
+    let server = hello.conversations.iter().find(|c| c.kind == Kind::Server).unwrap().id;
+    assert_eq!(first.request(send(server, "x")), Err(ErrorCode::Invalid));
+    assert_eq!(first.request(send(999, "x")), Err(ErrorCode::NotFound));
+    daemon.stop();
+    irc.expect("QUIT");
+}
+
+#[test]
+fn resumes_without_gaps() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 50);
+    let (daemon, mut irc, mut client, chan) = joined(&home, &listener);
+    let copy = client.log(chan, Range::Since(0), None).lines;
+    drop(client);
+
+    for i in 0..120 {
+        irc.send(&format!(":op!u@h PRIVMSG #chan :message {i}\n"));
+    }
+    // Lines that arrive while the client is catching up
+    let writer = thread::spawn(move || {
+        for i in 120..200 {
+            irc.send(&format!(":op!u@h PRIVMSG #chan :message {i}\n"));
+            thread::sleep(Duration::from_micros(300));
+        }
+        irc
+    });
+    let (mut client, _) = Client::connect(&daemon);
+    let last = copy.last().unwrap().seq;
+    let sync = |checksum: String| Command::Sync {
+        conversation: chan,
+        from: 1,
+        to: last,
+        checksum,
+        since: None,
+    };
+    let Ok(Response::Sync { valid: true, log }) = client.request(sync(Checksum::of(&copy))) else {
+        panic!("the copy should be valid")
+    };
+    let mut lines = log.lines;
+    // More than the daemon sends at once, so ask for what is before
+    while lines.first().is_some_and(|line| line.seq > last + 1) {
+        let older = client.log(
+            chan,
+            Range::Between {
+                from: last + 1,
+                to: lines[0].seq - 1,
+            },
+            None,
+        );
+        lines.splice(0..0, older.lines);
+    }
+    while !lines.last().is_some_and(|line| line.text.ends_with("message 199")) {
+        let new = client.wait(|event| match event {
+            Event::Lines { conversation, lines } if *conversation == chan => Some(lines.clone()),
+            _ => None,
+        });
+        // Events from before the answer are already in it
+        lines.extend(
+            new.into_iter()
+                .filter(|line| line.seq > lines.last().map_or(last, |line| line.seq))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let _irc = writer.join().unwrap();
+    let expected: Vec<u64> = (last + 1..=last + 200).collect();
+    assert_eq!(lines.iter().map(|line| line.seq).collect::<Vec<_>>(), expected);
+
+    // A wrong copy is replaced
+    match client.request(sync("bad".into())) {
+        Ok(Response::Sync { valid: false, log }) => assert!(log.limited && log.max_lines == 50 && !log.end),
+        other => panic!("{other:?}"),
+    }
+    let all: Vec<_> = [copy, lines].concat();
+    let ranges = vec![(1, 150), (3, 3)];
+    match client.request(Command::Checksum { conversation: chan, ranges }) {
+        Ok(Response::Checksum { checksums }) => assert_eq!(checksums, [Checksum::of(&all[..150]), Checksum::of(&all[2..3])]),
+        other => panic!("{other:?}"),
+    }
+    let ranges = vec![(1, 9999)];
+    assert_eq!(client.request(Command::Checksum { conversation: chan, ranges }), Err(ErrorCode::NotFound));
+    daemon.stop();
+}
+
+#[test]
+fn goes_back_to_the_channels_after_a_restart() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    let (daemon, mut irc, mut client, chan) = joined(&home, &listener);
+    for (channel, key) in [("other", None), ("secret", Some("key".to_string()))] {
+        let line = format!("JOIN #{channel}{}", key.as_ref().map(|key| format!(" {key}")).unwrap_or_default());
+        client.request(Command::Join { channel: channel.into(), key }).unwrap();
+        irc.expect(&line);
+        irc.send(&format!(":me!u@h JOIN #{channel}\n"));
+        irc.expect(&format!("MODE #{channel}"));
+    }
+    let other = client.wait_conversation(|c| c.name == "#other" && c.joined).id;
+    let leave = Command::Part {
+        conversation: other,
+        reason: "bye".into(),
+    };
+    client.request(leave).unwrap();
+    irc.expect("PART #other :bye");
+    irc.send(":me!u@h PART #other :bye\n");
+    client.wait_conversation(|c| c.name == "#other" && !c.joined);
+    daemon.stop();
+    drop(irc);
+
+    // Without any client asking
+    let daemon = home.start();
+    let mut irc = Irc::accept(&listener);
+    irc.welcome();
+    irc.expect("JOIN #secret key");
+    irc.expect("JOIN #chan");
+    let (_, hello) = Client::connect(&daemon);
+    let channel = hello.conversations.iter().find(|c| c.id == chan).unwrap();
+    assert!(channel.open && !channel.joined && channel.last > 0);
+    daemon.stop();
+}
+
+#[test]
+fn connects_again_when_the_connection_ends() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    let (daemon, irc, mut client, _) = joined(&home, &listener);
+    drop(irc);
+    let status = client.wait(|event| match event {
+        Event::Status { status } if status.retry_at.is_some() => Some(status.clone()),
+        _ => None,
+    });
+    assert_eq!(status.connection, Connection::Disconnected);
+    assert_eq!(status.problem.as_deref(), Some("Connection closed by the server"));
+    // After MIN_RETRY
+    Irc::accept(&listener);
+    client.request(Command::Disconnect).unwrap();
+    let (_, hello) = Client::connect(&daemon);
+    assert_eq!(hello.status, Default::default());
+    daemon.stop();
+}
+
+#[test]
+fn changes_the_networks() {
+    let (listener, port) = listener();
+    let home = Home::new(1, 1000);
+    let daemon = home.start();
+    let (mut client, hello) = Client::connect(&daemon);
+    assert_eq!(hello.networks.len(), 1);
+    let mut network = Network {
+        name: "New".into(),
+        address: "127.0.0.1".into(),
+        port,
+        tls: false,
+    };
+    client.request(Command::SetNetwork { network: network.clone() }).unwrap();
+    client.request(Command::Connect { network: "new".into() }).unwrap();
+    let _irc = Irc::accept(&listener);
+    network.port = 0;
+    assert_eq!(client.request(Command::SetNetwork { network }), Err(ErrorCode::Invalid));
+    assert_eq!(client.request(Command::Connect { network: "none".into() }), Err(ErrorCode::NotFound));
+    let chan = Command::Join {
+        channel: "a\r\nQUIT".into(),
+        key: None,
+    };
+    assert_eq!(client.request(chan), Err(ErrorCode::Invalid));
+    daemon.stop();
+}
+
+#[test]
+fn only_talks_to_who_has_the_token() {
+    let home = Home::new(1, 1000);
+    let daemon = home.start();
+    let hello = |version, token: &str| Command::Hello { version, token: token.into() };
+    assert_eq!(Client::open(&daemon).request(hello(VERSION, "wrong")), Err(ErrorCode::Unauthorized));
+    assert_eq!(Client::open(&daemon).request(hello(VERSION + 1, &daemon.token)), Err(ErrorCode::Version));
+    let mut client = Client::open(&daemon);
+    client.socket.send(Frame::text(r#"{"id":1,"request":{"type":"disconnect"}}"#)).unwrap();
+    assert!(matches!(
+        client.receive(),
+        Message::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
+    // A page of another site is refused before anything, a local one is not
+    let from = |origin: &str| {
+        let mut request = format!("ws://{}/ws", daemon.address).into_client_request().unwrap();
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+        tungstenite::connect(request).is_ok()
+    };
+    assert!(!from("https://evil.example"));
+    assert!(!from("null"));
+    assert!(from(&format!("http://{}", daemon.address)));
+
+    // A malformed request is answered, and doesn't end the connection
+    let (mut client, _) = Client::connect(&daemon);
+    client.socket.send(Frame::text(r#"{"id":77,"request":{"type":"dance"}}"#)).unwrap();
+    assert!(matches!(
+        client.receive(),
+        Message::Error {
+            id: Some(77),
+            code: ErrorCode::Invalid,
+            ..
+        }
+    ));
+    client.request(Command::Disconnect).unwrap();
+    daemon.stop();
+
+    #[cfg(unix)]
+    for file in ["token", "config", "log.db"] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(home.0.join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
+    }
+}
+
+/// The protocol must work in a browser, so a client in JavaScript reads the log and checks it.
+#[test]
+fn works_from_javascript() {
+    if Process::new("node").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: node is not installed");
+        return;
+    }
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    let (daemon, mut irc, mut client, _) = joined(&home, &listener);
+    let latin1: &[u8] = b":op!u@h PRIVMSG #chan :ol\xe1\r\n";
+    irc.0.get_mut().write_all(latin1).unwrap();
+    irc.send(":op!u@h PRIVMSG #chan :olá 🦀\n");
+    client.wait_text("🦀");
+    let output = Process::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/client.mjs"))
+        .args([format!("ws://{}/ws", daemon.address), daemon.token.clone()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    daemon.stop();
+}

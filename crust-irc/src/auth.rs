@@ -6,8 +6,8 @@ use aws_lc_rs::{digest, hmac};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 
-use crate::client::state::ServerFeatures;
-use crate::client::Source;
+use crate::state::ServerFeatures;
+use crate::Source;
 
 /// With the server in the address, the network only delivers to the real bot.
 pub const Q_ADDRESS: &str = "Q@CServe.quakenet.org";

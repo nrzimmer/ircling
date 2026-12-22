@@ -4,12 +4,12 @@ A simple IRC client written in rust
 
 The client is becoming a daemon, with interfaces that connect to it. For now:
 
-- `cargo run -- <host> <port>` connects without encryption and prints what happens. Use `+<port>` for TLS.
+- `cargo run -p crustd` runs the daemon, which speaks the protocol in [PROTOCOL.md](PROTOCOL.md).
 - `cargo run -p crust-tui` opens the terminal interface, which is not connected to anything yet.
 
 ## Logging in automatically
 
-Add the server to `~/.config/crust`, next to `user`. The `address` must be the host given on the command line.
+Add the server to `~/.config/crust`, next to `user`. The `address` must be the one of the network.
 
 ```json
 "servers": [
