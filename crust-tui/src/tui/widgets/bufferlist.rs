@@ -6,13 +6,14 @@ use crossterm::QueueableCommand;
 
 use crate::tui::constants::MIN_BUFFER_LIST_WIDTH;
 use crate::tui::position::{Point, Size};
+use crate::tui::text::fit;
 use crate::tui::traits::Draw;
 use crate::{impl_dirty, impl_resize};
 
 pub struct BufferList {
     pub pos: Point,
     pub size: Size,
-    list: Vec<String>,
+    list: Vec<(Color, String)>,
     dirty: bool,
 }
 
@@ -25,15 +26,21 @@ impl BufferList {
             dirty: true,
         }
     }
+
+    pub fn set(&mut self, list: Vec<(Color, String)>) {
+        self.dirty |= self.list != list;
+        self.list = list;
+    }
 }
 
 impl Draw for BufferList {
     fn draw(&mut self, out: &mut impl QueueableCommand) -> io::Result<()> {
         if self.dirty {
             self.dirty = false;
-            for (i, text) in self.list.iter().enumerate() {
-                out.queue(MoveTo(self.pos.x, self.pos.y + i as u16))?;
-                out.queue(Print(text.clone().with(Color::Red)))?;
+            for i in 0..self.size.height {
+                let (color, text) = self.list.get(i as usize).map_or((Color::Reset, ""), |(color, text)| (*color, text));
+                out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
+                out.queue(Print(fit(text, self.size.width as usize).with(color)))?;
             }
         }
         Ok(())

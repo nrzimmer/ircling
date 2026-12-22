@@ -55,10 +55,6 @@ impl Point {
     pub fn set_x(&self, x: u16) -> Self {
         (x, self.y).into()
     }
-
-    pub fn set_y(&self, y: u16) -> Self {
-        (self.x, y).into()
-    }
 }
 
 impl Size {

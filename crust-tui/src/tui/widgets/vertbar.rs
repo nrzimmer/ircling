@@ -29,8 +29,8 @@ impl VertBar {
                 dirty: true,
             },
             VertBarType::Right => Self {
-                pos: (width - MIN_NICK_LIST_WIDTH - 1, 1).into(),
-                size: (1, height - 3).into(),
+                pos: (width.saturating_sub(MIN_NICK_LIST_WIDTH + 1), 1).into(),
+                size: (1, height.saturating_sub(3)).into(),
                 ch: '│',
                 dirty: true,
             },

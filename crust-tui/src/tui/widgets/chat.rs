@@ -1,19 +1,35 @@
+use crate::model::Chat as ChatModel;
 use crate::tui::constants::{MIN_BUFFER_LIST_WIDTH, MIN_NICK_LIST_WIDTH};
 use crate::tui::position::{Point, Size};
+use crate::tui::text::{fit, wrap};
 use crate::tui::traits::Draw;
 use crate::{impl_dirty, impl_resize};
 use crossterm::cursor::MoveTo;
-use crossterm::style::Print;
+use crossterm::style::{Color, Print, Stylize};
 use crossterm::QueueableCommand;
-use message::ChatMessage;
+use message::{local_time, ChatMessage};
 use std::io;
 
 pub mod message;
 
+/// `12:34 `
+const TIME_WIDTH: usize = 6;
+
+/// A row of the screen, and where it comes from: a line, the position of a note after it, or 0 for the line
+/// itself, and the part of the wrapped text.
+#[derive(Clone)]
+struct Row {
+    key: (u64, usize, usize),
+    color: Color,
+    text: String,
+}
+
 pub struct Chat {
     pub pos: Point,
-    size: Size,
-    content: Vec<ChatMessage>,
+    pub size: Size,
+    rows: Vec<Row>,
+    /// The row at the bottom, or `None` to follow the newest
+    anchor: Option<(u64, usize, usize)>,
     dirty: bool,
 }
 
@@ -21,15 +37,102 @@ impl Chat {
     pub fn new(width: u16, height: u16) -> Self {
         Self {
             pos: (MIN_BUFFER_LIST_WIDTH + 1, 1).into(),
-            size: (width - MIN_BUFFER_LIST_WIDTH - MIN_NICK_LIST_WIDTH - 2, height - 3).into(),
-            content: Vec::new(),
+            size: (width.saturating_sub(MIN_BUFFER_LIST_WIDTH + MIN_NICK_LIST_WIDTH + 2), height.saturating_sub(3)).into(),
+            rows: Vec::new(),
+            anchor: None,
             dirty: true,
         }
     }
 
-    pub fn append(&mut self, text: String) {
+    /// Prepares what to show. With `raw`, shows every line exactly as it was.
+    pub fn set(&mut self, chat: Option<&ChatModel>, raw: bool) {
         self.dirty = true;
-        self.content.push(text.into());
+        self.rows.clear();
+        let Some(chat) = chat else { return };
+        let mut notes = chat.notes.iter().peekable();
+        let first = chat.lines.first().map_or(0, |line| line.seq);
+        let mut day = None;
+        // Notes about lines that are not loaded come back with them
+        while notes.next_if(|(after, _)| *after < first && first > 1).is_some() {}
+        while let Some((after, text)) = notes.next_if(|(after, _)| *after < first || chat.lines.is_empty()) {
+            self.add((*after, 1, 0), None, &ChatMessage::Note { message: text.clone() });
+        }
+        for line in &chat.lines {
+            let message = match raw {
+                true => Some(ChatMessage::Raw {
+                    direction: line.direction,
+                    text: line.text.clone(),
+                }),
+                false => ChatMessage::new(line, chat.info.kind),
+            };
+            if let Some(message) = message {
+                let time = local_time(line.at);
+                if day.replace(time.date_naive()) != Some(time.date_naive()) {
+                    self.add((line.seq, 0, 0), None, &ChatMessage::ChangeDay { date: time.date_naive() });
+                }
+                self.add((line.seq, 0, 1), Some(time.format("%H:%M ").to_string()), &message);
+            }
+            let mut position = 0;
+            while let Some((_, text)) = notes.next_if(|(after, _)| *after <= line.seq) {
+                position += 1;
+                self.add((line.seq, position, 0), None, &ChatMessage::Note { message: text.clone() });
+            }
+        }
+    }
+
+    fn add(&mut self, key: (u64, usize, usize), time: Option<String>, message: &ChatMessage) {
+        let (color, text) = message.render();
+        let text = format!("{}{text}", time.unwrap_or_else(|| " ".repeat(TIME_WIDTH)));
+        for (i, text) in wrap(&text, self.size.width.max(1) as usize, TIME_WIDTH).into_iter().enumerate() {
+            self.rows.push(Row {
+                key: (key.0, key.1, key.2 + i),
+                color,
+                text,
+            });
+        }
+    }
+
+    /// Number of rows up to the bottom of the screen.
+    fn end(&self) -> usize {
+        match self.anchor {
+            Some(anchor) => self.rows.partition_point(|row| row.key <= anchor),
+            None => self.rows.len(),
+        }
+    }
+
+    pub fn is_at_bottom(&self) -> bool {
+        self.anchor.is_none()
+    }
+
+    /// Whether older lines are needed to fill the screen, with one more screen in advance.
+    pub fn needs_more(&self) -> bool {
+        self.end() < self.size.height as usize * 2
+    }
+
+    pub fn page_up(&mut self) {
+        let height = self.size.height as usize;
+        let end = self.end().saturating_sub(height.saturating_sub(1)).max(height.min(self.rows.len()));
+        if end < self.rows.len() && end > 0 {
+            self.anchor = Some(self.rows[end - 1].key);
+        }
+        self.dirty = true;
+    }
+
+    pub fn page_down(&mut self) {
+        let end = self.end() + (self.size.height as usize).saturating_sub(1);
+        self.anchor = if end < self.rows.len() { Some(self.rows[end - 1].key) } else { None };
+        self.dirty = true;
+    }
+
+    pub fn to_bottom(&mut self) {
+        self.anchor = None;
+        self.dirty = true;
+    }
+
+    /// The rows on the screen.
+    fn visible(&self) -> &[Row] {
+        let end = self.end();
+        &self.rows[end.saturating_sub(self.size.height as usize)..end]
     }
 }
 
@@ -37,59 +140,84 @@ impl Draw for Chat {
     fn draw(&mut self, out: &mut impl QueueableCommand) -> io::Result<()> {
         if self.dirty {
             self.dirty = false;
-            let mut screen: Vec<String> = Vec::new();
-            for item in self.content.clone().iter_mut() {
-                match item {
-                    ChatMessage::Info { message } => {
-                        let mut lines: Vec<String> = split_lines_with_max_len(&message, self.size.width as usize);
-                        screen.append(&mut lines);
-                    }
-                    ChatMessage::FromUser { .. } => {}
-                    ChatMessage::Join { .. } => {}
-                    ChatMessage::Leave { .. } => {}
-                    ChatMessage::Quick { .. } => {}
-                    ChatMessage::ChangeDay { .. } => {}
-                    ChatMessage::Mode { .. } => {}
-                }
-            }
-            if screen.len() > self.size.height as usize {
-                for i in (0..self.size.height).rev() {
-                    out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
-                    out.queue(Print(screen.pop().unwrap()))?;
-                }
-            } else {
-                for i in 0..screen.len() {
-                    out.queue(MoveTo(self.pos.x, self.pos.y + i as u16))?;
-                    out.queue(Print(screen.get(i).unwrap()))?;
-                }
+            let visible = self.visible();
+            for i in 0..self.size.height {
+                let (color, text) = visible.get(i as usize).map_or((Color::Reset, ""), |row| (row.color, &row.text));
+                out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
+                out.queue(Print(fit(text, self.size.width as usize).with(color)))?;
             }
         }
         Ok(())
     }
 }
 
-fn split_lines_with_max_len(input: &str, max_len: usize) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut current_line = String::with_capacity(max_len);
-
-    for word in input.split_whitespace() {
-        if current_line.is_empty() {
-            current_line.push_str(word);
-        } else if current_line.len() + 1 + word.len() <= max_len {
-            current_line.push_str(&format!(" {}", word));
-        } else {
-            result.push(format!("{:max_len$}", current_line));
-            current_line.clear();
-            current_line.push_str(word);
-        }
-    }
-
-    if !current_line.is_empty() {
-        result.push(format!("{:max_len$}", current_line));
-    }
-
-    result
-}
-
 impl_resize!(for Chat);
 impl_dirty!(for Chat);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crust_proto::{Conversation, Direction, Kind, Line};
+
+    fn model(from: u64, to: u64) -> ChatModel {
+        let info = Conversation {
+            id: 1,
+            network: "net".into(),
+            kind: Kind::Channel,
+            name: "#c".into(),
+            open: true,
+            joined: true,
+            topic: String::new(),
+            modes: String::new(),
+            last: to,
+            read: 0,
+            unread: 0,
+        };
+        let text = |seq| format!(":a!u@h PRIVMSG #c :message {seq}");
+        ChatModel::with_lines(
+            info,
+            (from..=to)
+                .map(|seq| Line::new(seq, 0, Direction::In, true, None, text(seq).as_bytes()))
+                .collect(),
+        )
+    }
+
+    fn last_shown(chat: &Chat) -> u64 {
+        chat.visible().last().unwrap().key.0
+    }
+
+    #[test]
+    fn stays_in_place_when_lines_arrive() {
+        let mut chat = Chat::new(80, 13); // 10 rows
+        chat.set(Some(&model(50, 100)), false);
+        assert_eq!((last_shown(&chat), chat.visible().len()), (100, 10));
+        chat.page_up();
+        assert_eq!(last_shown(&chat), 91);
+        chat.set(Some(&model(20, 130)), false);
+        assert_eq!(last_shown(&chat), 91);
+        assert!(!chat.needs_more());
+        for _ in 0..50 {
+            chat.page_up();
+        }
+        assert_eq!((chat.visible()[0].key.0, chat.visible().len()), (20, 10));
+        assert!(chat.needs_more());
+        for _ in 0..50 {
+            chat.page_down();
+        }
+        assert!(chat.is_at_bottom());
+        assert_eq!(last_shown(&chat), 130);
+    }
+
+    #[test]
+    fn shows_notes_where_they_happened() {
+        let mut chat = Chat::new(80, 13);
+        let mut model = model(1, 3);
+        model.notes = vec![(0, "first".into()), (2, "second".into()), (3, "third".into())];
+        chat.set(Some(&model), false);
+        let texts: Vec<_> = chat.rows.iter().map(|row| row.text[TIME_WIDTH..].to_string()).collect();
+        assert_eq!(texts[0], "! first");
+        assert_eq!(texts[2..], ["<a> message 1", "<a> message 2", "! second", "<a> message 3", "! third"]);
+        chat.set(None, false);
+        assert!(chat.visible().is_empty() && chat.is_at_bottom());
+    }
+}

@@ -1,40 +1,54 @@
-use crate::client::Client;
-use crossterm::cursor::MoveTo;
-use crossterm::{terminal, QueueableCommand};
-use std::cell::RefCell;
-use std::io::Write;
-use std::rc::Rc;
+use std::io::stdout;
+use std::process::ExitCode;
 
-// Kept until the interface talks to the daemon
-#[allow(dead_code)]
-mod client;
-#[allow(dead_code)]
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::{cursor, ExecutableCommand};
+use crust_proto::files;
+
+use crate::cache::Cache;
+use crate::config::Config;
+use crate::link::Link;
+use crate::model::Model;
+
+mod cache;
+mod config;
+mod link;
+mod model;
+mod ranges;
 mod tui;
 
-pub fn main() -> Result<(), usize> {
-    let (w, h) = terminal::size().unwrap();
-    for _ in 0..h {
-        println!();
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
     }
-
-    let client = Rc::new(RefCell::new(Client::default()));
-
-    let _ = terminal::enable_raw_mode();
-
-    let mut frame = tui::Window::new(w, h, client);
-    if let Err(e) = frame.run() {
-        finalize(h);
-        println!("{e}");
-        return Err(3);
-    }
-
-    finalize(h);
-    Ok(())
 }
 
-fn finalize(h: u16) {
-    let mut out = std::io::stdout();
-    let _ = out.queue(MoveTo(0, h + 1));
-    let _ = out.flush();
+fn run() -> Result<(), String> {
+    let config = Config::load(&files::tui_config().map_err(|e| e.to_string())?)?;
+    let cache = Cache::open(&files::tui_cache().map_err(|e| e.to_string())?.join("log.db"))?;
+    let model = Model::new(cache, config.days, config.page);
+    let link = Link::start(config);
+
+    let (width, height) = terminal::size().map_err(|e| format!("Not in a terminal: {e}"))?;
+    // Also gives the terminal back if there is a panic, before its message
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        default_hook(info);
+    }));
+    terminal::enable_raw_mode().map_err(|e| format!("Failed to use the terminal: {e}"))?;
+    let _ = stdout().execute(EnterAlternateScreen);
+    let result = tui::Window::new(width, height, link, model).run();
+    restore();
+    result
+}
+
+fn restore() {
+    let _ = stdout().execute(LeaveAlternateScreen);
+    let _ = stdout().execute(cursor::Show);
     let _ = terminal::disable_raw_mode();
 }

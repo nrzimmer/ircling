@@ -7,167 +7,314 @@
 // Youtube playlist about the project: https://www.youtube.com/watch?v=qmmQAAJzM54&list=PLpM-Dvs8t0VZ1tPn-Qqdro3p_5s1HuMyF
 // Twitch: https://www.twitch.tv/tsoding
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use crust_proto::{Command as Request, Kind, Network};
 
-use crate::client::{Client, ClientError};
+use crate::model::Model;
 use crate::tui::commands::CmdErr::*;
 use crate::tui::commands::CmdOk::*;
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum CmdOk {
     Ran,
-    Print(String),
-    Help(String, String),
+    Print(Vec<String>),
+    /// Shows or hides what is normally not shown
+    ToggleRaw,
     Quit,
 }
 
 #[derive(Debug)]
 pub enum CmdErr {
-    NotACommand,
-    NotConnected,
-    AlreadyConnected,
-    InvalidParameters,
     InvalidCommand(String),
-    HelpNotFound,
+    /// With the right way to use it
+    InvalidParameters(&'static str),
+    /// The command needs a channel or private conversation
+    WrongConversation,
+    Cache(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for CmdErr {
+    fn from(error: rusqlite::Error) -> Self {
+        Cache(error)
+    }
 }
 
 pub type CommandResult = Result<CmdOk, CmdErr>;
-type CommandFunc = fn(&mut CommandParser, &str) -> CommandResult;
+type CommandFunc = fn(&mut Model, &str) -> CommandResult;
 
 struct Command {
-    name: &'static str,
+    names: &'static [&'static str],
     description: &'static str,
     signature: &'static str,
     run: CommandFunc,
 }
 
-pub struct CommandParser {
-    client: Rc<RefCell<Client>>,
-    cmd_list: Vec<Command>,
+const COMMANDS: &[Command] = &[
+    Command {
+        names: &["connect"],
+        description: "Connect to a network, or to a server. With + before the port, uses TLS",
+        signature: "/connect <network> | <host> [+]<port>",
+        run: connect,
+    },
+    Command {
+        names: &["c"],
+        description: "Connect to QuakeNet",
+        signature: "/c",
+        run: connect_quakenet,
+    },
+    Command {
+        names: &["disconnect"],
+        description: "Leave the network",
+        signature: "/disconnect",
+        run: |model, _| {
+            model.act(Request::Disconnect);
+            Ok(Ran)
+        },
+    },
+    Command {
+        names: &["networks"],
+        description: "List the networks",
+        signature: "/networks",
+        run: networks,
+    },
+    Command {
+        names: &["join", "j"],
+        description: "Join a channel",
+        signature: "/join <channel> [key]",
+        run: join,
+    },
+    Command {
+        names: &["part", "leave"],
+        description: "Leave this channel",
+        signature: "/part [reason]",
+        run: part,
+    },
+    Command {
+        names: &["query", "msg"],
+        description: "Open a private conversation",
+        signature: "/query <nick> [message]",
+        run: query,
+    },
+    Command {
+        names: &["close"],
+        description: "Take this conversation out of the list. Nothing is erased",
+        signature: "/close",
+        run: close,
+    },
+    Command {
+        names: &["me"],
+        description: "Say what you are doing",
+        signature: "/me <action>",
+        run: me,
+    },
+    Command {
+        names: &["nick"],
+        description: "Change your nick",
+        signature: "/nick <nick>",
+        run: nick,
+    },
+    Command {
+        names: &["topic"],
+        description: "Change the topic of this channel",
+        signature: "/topic <topic>",
+        run: topic,
+    },
+    Command {
+        names: &["raw", "quote"],
+        description: "Send a line to the server as it is",
+        signature: "/raw <line>",
+        run: raw,
+    },
+    Command {
+        names: &["log"],
+        description: "Show every line as it was on the network, or go back to normal",
+        signature: "/log",
+        run: |_, _| Ok(ToggleRaw),
+    },
+    Command {
+        names: &["help", "h"],
+        description: "Print help",
+        signature: "/help [command]",
+        run: help,
+    },
+    Command {
+        names: &["quit", "q"],
+        description: "Close the interface. You stay connected to the network",
+        signature: "/quit",
+        run: |_, _| Ok(Quit),
+    },
+];
+
+/// Runs a command, or says something in the current conversation.
+pub fn try_run(model: &mut Model, prompt: &str) -> CommandResult {
+    match prompt.strip_prefix('/') {
+        // To say something that starts with /
+        Some(text) if text.starts_with('/') => say(model, text, false),
+        None => say(model, prompt, false),
+        Some(text) => {
+            let (name, argument) = text.split_once(' ').unwrap_or((text, ""));
+            match find_command(name) {
+                Some(command) => (command.run)(model, argument.trim()),
+                None => Err(InvalidCommand(format!("/{name}"))),
+            }
+        }
+    }
 }
 
-impl CommandParser {
-    pub fn new(client: Rc<RefCell<Client>>) -> Self {
-        let mut result = CommandParser { cmd_list: Vec::new(), client };
+fn find_command(name: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|command| command.names.contains(&name))
+}
 
-        result.register("join", "Join a channel", "/join <channel>", Self::join);
-        result.register("j", "Join a channel", "/j <channel>", Self::join);
+fn usage(name: &str) -> CmdErr {
+    InvalidParameters(find_command(name).map_or("", |command| command.signature))
+}
 
-        result.register("connect", "Connect to a server at <host> and <port>, using TLS if the port starts with +", "/connect <host> [+]<port>", Self::connect);
-        result.register("c", "connects to quakenet", "/c", Self::connect_quakenet);
-
-        result.register("quit", "Close the chat", "/quit", Self::quit);
-        result.register("q", "Close the chat", "/q", Self::quit);
-
-        result.register("help", "Print help", "/help [command]", Self::help);
-        result.register("h", "Print help", "/h [command]", Self::help);
-
-        result
+/// The current conversation, if there is someone in it.
+fn conversation(model: &Model) -> Result<u64, CmdErr> {
+    match model.current() {
+        Some(chat) if chat.info.kind != Kind::Server => Ok(chat.info.id),
+        _ => Err(WrongConversation),
     }
+}
 
-    fn connect(&mut self, argument: &str) -> CommandResult {
-        if self.client.borrow().is_connected() {
-            return Err(AlreadyConnected);
-        }
-
-        let chunks: Vec<&str> = argument.split(' ').filter(|s| !s.is_empty()).collect();
-        match &chunks[..] {
-            &[ip, port] => {
-                let (tls, port) = match port.strip_prefix('+') {
-                    Some(port) => (true, port),
-                    None => (false, port),
-                };
-                let port = port.parse().map_err(|_| InvalidParameters)?;
-                let mut client = self.client.borrow_mut();
-                let result = if tls { client.connect_tls(ip, port) } else { client.connect(ip, port) };
-                if let Err(ClientError::InvalidParameter(_)) = result {
-                    return Err(InvalidParameters);
-                }
-                Ok(Ran)
-            }
-            _ => Err(InvalidParameters),
-        }
+fn channel(model: &Model) -> Result<u64, CmdErr> {
+    match model.current() {
+        Some(chat) if chat.info.kind == Kind::Channel => Ok(chat.info.id),
+        _ => Err(WrongConversation),
     }
+}
 
-    fn connect_quakenet(&mut self, _argument: &str) -> CommandResult {
-        if self.client.borrow().is_connected() {
-            return Err(AlreadyConnected);
-        }
-
-        let _ = self.client.borrow_mut().connect("irc.quakenet.org", 6667);
-        Ok(Ran)
+fn say(model: &mut Model, text: &str, action: bool) -> CommandResult {
+    if text.trim().is_empty() {
+        return Ok(Ran);
     }
+    let conversation = conversation(model)?;
+    model.act(Request::Send {
+        conversation,
+        text: text.to_string(),
+        action,
+    });
+    Ok(Ran)
+}
 
-    fn join(&mut self, argument: &str) -> CommandResult {
-        if !self.client.borrow().is_connected() {
-            return Err(NotConnected);
-        }
-
-        let chunks: Vec<&str> = argument.split(' ').filter(|s| !s.is_empty()).collect();
-        match &chunks[..] {
-            &[channel] => {
-                let _ = self.client.borrow_mut().join(channel);
-            }
-            _ => {
-                return Err(InvalidParameters);
-            }
-        }
-        Ok(Ran)
-    }
-
-    fn quit(&mut self, _: &str) -> CommandResult {
-        Ok(Quit)
-    }
-
-    fn help(&mut self, argument: &str) -> CommandResult {
-        let chunks: Vec<&str> = argument.split(' ').filter(|s| !s.is_empty()).collect();
-        match &chunks[..] {
-            &[command] => {
-                if let Some(cmd) = self.find_command(command) {
-                    return Ok(Help(cmd.description.into(), cmd.signature.into()));
-                }
-            }
-            &[] => {
-                todo!();
-            }
-            _ => {
-                return Err(HelpNotFound);
-            }
-        }
-        Ok(Ran)
-    }
-
-    fn register(&mut self, name: &'static str, description: &'static str, signature: &'static str, run_function: CommandFunc) {
-        if let Some(cmd) = self.cmd_list.iter_mut().find(|command| command.name == name) {
-            cmd.description = description;
-            cmd.signature = signature;
-            cmd.run = run_function;
-        } else {
-            self.cmd_list.push(Command {
+fn connect(model: &mut Model, argument: &str) -> CommandResult {
+    let chunks: Vec<&str> = argument.split_whitespace().collect();
+    match chunks[..] {
+        [name] => model.act(Request::Connect { network: name.to_string() }),
+        [host, port] => {
+            let (tls, port) = match port.strip_prefix('+') {
+                Some(port) => (true, port),
+                None => (false, port),
+            };
+            let port = port.parse().ok().filter(|port| *port > 0).ok_or_else(|| usage("connect"))?;
+            // The configuration may have a better name for it
+            let known = model.networks.iter().find(|network| network.address.eq_ignore_ascii_case(host));
+            let name = known.map_or(host, |network| &network.name).to_string();
+            model.connect(Network {
                 name,
-                description,
-                signature,
-                run: run_function,
+                address: host.to_string(),
+                port,
+                tls,
             });
         }
+        _ => return Err(usage("connect")),
     }
+    Ok(Ran)
+}
 
-    fn find_command(&self, name: &str) -> Option<&Command> {
-        self.cmd_list.iter().find(|command| command.name == name)
+fn connect_quakenet(model: &mut Model, _: &str) -> CommandResult {
+    match model.networks.iter().find(|network| network.name.eq_ignore_ascii_case("quakenet")).cloned() {
+        Some(network) => model.connect(network),
+        None => return connect(model, "irc.quakenet.org 6667"),
     }
+    Ok(Ran)
+}
 
-    pub fn try_run(&mut self, prompt: &String) -> CommandResult {
-        if let Some(prompt) = prompt.strip_prefix(&['/']) {
-            let mut iter = prompt.splitn(2, |x| x == ' ');
-            let name = iter.next().unwrap_or(prompt);
-            let argument = iter.next().unwrap_or("");
-            return if let Some(command) = self.find_command(&name) {
-                (command.run)(self, &argument)
-            } else {
-                Err(InvalidCommand(format!("/{name}")))
-            };
-        }
-        Err(NotACommand)
+fn networks(model: &mut Model, _: &str) -> CommandResult {
+    let list = model.networks.iter().map(|network| {
+        let tls = if network.tls { "+" } else { "" };
+        format!("{}: {} {tls}{}", network.name, network.address, network.port)
+    });
+    Ok(Print(list.collect()))
+}
+
+fn join(model: &mut Model, argument: &str) -> CommandResult {
+    let chunks: Vec<&str> = argument.split_whitespace().collect();
+    match chunks[..] {
+        [channel] => model.join(channel.to_string(), None)?,
+        [channel, key] => model.join(channel.to_string(), Some(key.to_string()))?,
+        _ => return Err(usage("join")),
     }
+    Ok(Ran)
+}
+
+fn part(model: &mut Model, argument: &str) -> CommandResult {
+    let conversation = channel(model)?;
+    model.act(Request::Part {
+        conversation,
+        reason: argument.to_string(),
+    });
+    Ok(Ran)
+}
+
+fn query(model: &mut Model, argument: &str) -> CommandResult {
+    let (nick, text) = argument.split_once(' ').unwrap_or((argument, ""));
+    if nick.is_empty() {
+        return Err(usage("query"));
+    }
+    let text = Some(text.trim().to_string()).filter(|text| !text.is_empty());
+    model.query(nick.to_string(), text);
+    Ok(Ran)
+}
+
+fn close(model: &mut Model, _: &str) -> CommandResult {
+    let conversation = model.current().ok_or(WrongConversation)?.info.id;
+    model.close(conversation)?;
+    Ok(Ran)
+}
+
+fn me(model: &mut Model, argument: &str) -> CommandResult {
+    if argument.is_empty() {
+        return Err(usage("me"));
+    }
+    say(model, argument, true)
+}
+
+fn nick(model: &mut Model, argument: &str) -> CommandResult {
+    if argument.is_empty() || argument.contains(' ') {
+        return Err(usage("nick"));
+    }
+    model.act(Request::Nick { nick: argument.to_string() });
+    Ok(Ran)
+}
+
+fn topic(model: &mut Model, argument: &str) -> CommandResult {
+    let conversation = channel(model)?;
+    if argument.is_empty() {
+        return Err(usage("topic"));
+    }
+    model.act(Request::Topic {
+        conversation,
+        topic: argument.to_string(),
+    });
+    Ok(Ran)
+}
+
+fn raw(model: &mut Model, argument: &str) -> CommandResult {
+    if argument.is_empty() {
+        return Err(usage("raw"));
+    }
+    model.act(Request::Raw { line: argument.to_string() });
+    Ok(Ran)
+}
+
+fn help(_: &mut Model, argument: &str) -> CommandResult {
+    let describe = |command: &Command| format!("{} - {}", command.signature, command.description);
+    if argument.is_empty() {
+        let mut lines: Vec<String> = COMMANDS.iter().map(describe).collect();
+        lines.push("Page Up and Page Down move in the log. Ctrl+N and Ctrl+P change the conversation.".to_string());
+        return Ok(Print(lines));
+    }
+    let name = argument.trim_start_matches('/');
+    let command = find_command(name).ok_or_else(|| InvalidCommand(format!("/{name}")))?;
+    Ok(Print(vec![describe(command)]))
 }

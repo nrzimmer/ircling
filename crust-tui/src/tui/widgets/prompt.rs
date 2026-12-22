@@ -2,13 +2,15 @@ use std::cmp::max;
 use std::io;
 use std::ops::{AddAssign, SubAssign};
 
-use crossterm::cursor::{MoveTo, MoveToColumn};
+use crossterm::cursor::MoveTo;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crossterm::style::{Color, Print, Stylize};
 use crossterm::QueueableCommand;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::constants::MIN_BUFFER_LIST_WIDTH;
 use crate::tui::position::{Point, Size};
+use crate::tui::text::fit;
 use crate::tui::traits::Draw;
 use crate::{impl_dirty, impl_resize};
 
@@ -46,15 +48,6 @@ impl Cursor {
         self.dirty = true;
     }
 
-    fn should_move(&mut self, a: u16, b: usize) -> Option<u16> {
-        if self.dirty {
-            self.dirty = false;
-            Some((self.pos + a as usize + b + 1) as u16)
-        } else {
-            None
-        }
-    }
-
     fn isize(&self) -> isize {
         self.pos as isize
     }
@@ -66,7 +59,6 @@ pub struct Prompt {
     text: String,
     dirty: bool,
     buffer: Vec<char>,
-    prev_buffer_len: usize,
     cursor: Cursor,
     // scroll: u16,
 }
@@ -74,20 +66,25 @@ pub struct Prompt {
 impl Prompt {
     pub fn new(width: u16, height: u16) -> Self {
         Self {
-            pos: (MIN_BUFFER_LIST_WIDTH + 1, height - 1).into(),
-            size: (width - MIN_BUFFER_LIST_WIDTH - 1, 1).into(),
-            text: "[@_Fulgore_(i)]".into(),
+            pos: (MIN_BUFFER_LIST_WIDTH + 1, height.saturating_sub(1)).into(),
+            size: (width.saturating_sub(MIN_BUFFER_LIST_WIDTH + 1), 1).into(),
+            text: String::new(),
             dirty: true,
             buffer: Vec::with_capacity(1024),
-            prev_buffer_len: 0,
             cursor: Cursor { pos: 0, dirty: true },
             // scroll: 0,
         }
     }
 
+    /// What goes before the text.
+    pub fn set(&mut self, label: String) {
+        self.dirty |= self.text != label;
+        self.text = label;
+    }
+
     pub fn key_press(&mut self, event: KeyEvent) -> Option<String> {
         match event.code {
-            KeyCode::Char(ch) => {
+            KeyCode::Char(ch) if !event.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 self.dirty = true;
                 self.buffer.insert(self.cursor.pos, ch);
                 self.cursor += 1;
@@ -133,8 +130,9 @@ impl Prompt {
 
         if event.modifiers.contains(KeyModifiers::CONTROL) {
             self.dirty = true;
+            let before = self.buffer.len();
             remove_chars(self, |c| !c.is_whitespace());
-            if self.prev_buffer_len == self.buffer.len() {
+            if before == self.buffer.len() {
                 remove_chars(self, |c| c.is_whitespace());
             }
             return;
@@ -182,33 +180,63 @@ impl Prompt {
 
     fn safe_at(&self, idx: isize) -> char {
         let idx = max(idx, 0) as usize;
-        self.buffer.get(idx).unwrap_or(&' ').clone()
+        *self.buffer.get(idx).unwrap_or(&' ')
     }
 }
 
 impl Draw for Prompt {
     fn draw(&mut self, out: &mut impl QueueableCommand) -> io::Result<()> {
-        if self.dirty {
-            self.dirty = false;
-            self.cursor.dirty = true;
-            let str = format!("{} ", self.text).with(Color::DarkGreen);
-            out.queue(MoveTo(self.pos.x, self.pos.y))?;
-            out.queue(Print(str))?;
-            out.queue(Print(self.buffer.iter().collect::<String>()))?;
-            if self.buffer.len() != self.prev_buffer_len {
-                out.queue(Print(" ".repeat(self.prev_buffer_len)))?;
-                self.prev_buffer_len = self.buffer.len();
-            }
-        }
-
         self.cursor.sync(self.buffer.len());
-
-        if let Some(col) = self.cursor.should_move(self.pos.x, self.text.len()) {
-            out.queue(MoveToColumn(col))?;
+        let label = if self.text.is_empty() { String::new() } else { format!("{} ", self.text) };
+        let room = (self.size.width as usize).saturating_sub(label.width());
+        // The part of the text that has the cursor
+        let columns = |chars: &[char]| chars.iter().map(|ch| ch.width().unwrap_or(0)).sum::<usize>();
+        let mut start = 0;
+        while start < self.cursor.pos && columns(&self.buffer[start..self.cursor.pos]) + 1 > room {
+            start += 1;
         }
+        if self.dirty || self.cursor.dirty {
+            self.dirty = false;
+            self.cursor.dirty = false;
+            out.queue(MoveTo(self.pos.x, self.pos.y))?;
+            out.queue(Print(label.clone().with(Color::DarkGreen)))?;
+            out.queue(Print(fit(&self.buffer[start..].iter().collect::<String>(), room)))?;
+        }
+        // Always, since the other widgets move it
+        let column = label.width() + columns(&self.buffer[start..self.cursor.pos]);
+        out.queue(MoveTo(self.pos.x + column as u16, self.pos.y))?;
         Ok(())
     }
 }
 
 impl_resize!(for Prompt);
 impl_dirty!(for Prompt);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(prompt: &mut Prompt, code: KeyCode) -> Option<String> {
+        prompt.key_press(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn keeps_a_long_text_in_its_row() {
+        let mut prompt = Prompt::new(37, 10); // 20 columns
+        prompt.set("[me]".into());
+        for ch in "a text much longer than the screen, até o fim".chars() {
+            press(&mut prompt, KeyCode::Char(ch));
+        }
+        let mut out = Vec::new();
+        prompt.draw(&mut out).unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains("reen, até o fim"[1..].trim_start()), "{shown:?}");
+        assert!(!shown.contains("a text"));
+        assert!(shown.ends_with("\x1b[10;37H"), "{shown:?}");
+        press(&mut prompt, KeyCode::Home);
+        let mut out = Vec::new();
+        prompt.draw(&mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("a text much lo"));
+        assert_eq!(press(&mut prompt, KeyCode::Enter).unwrap(), "a text much longer than the screen, até o fim");
+    }
+}

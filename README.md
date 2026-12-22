@@ -1,15 +1,77 @@
 A simple IRC client written in rust
 
-## State
+`crustd` is a daemon that stays connected to IRC and keeps the log. The interfaces connect to it, show what
+happened while they were closed, and can be closed without leaving the network.
 
-The client is becoming a daemon, with interfaces that connect to it. For now:
+- `crust-irc`: the IRC client, as a library
+- `crust-proto`: what the daemon and the interfaces say to each other, described in [PROTOCOL.md](PROTOCOL.md)
+- `crustd`: the daemon
+- `crust-tui`: the terminal interface
 
-- `cargo run -p crustd` runs the daemon, which speaks the protocol in [PROTOCOL.md](PROTOCOL.md).
-- `cargo run -p crust-tui` opens the terminal interface, which is not connected to anything yet.
+## Installing
+
+```sh
+cargo install --path crustd
+cargo install --path crust-tui
+crustd # the first time, in a terminal: asks for your nicks and creates ~/.config/crust
+```
+
+To leave the daemon always running, stop it and use the systemd service:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp crustd/crustd.service ~/.config/systemd/user/
+systemctl --user enable --now crustd
+loginctl enable-linger # on a server, to keep it running when you log out
+```
+
+Then open `crust-tui`:
+
+- `/connect <host> [+]<port>` adds a network and connects to it, with TLS if there is a `+`. The next times,
+  `/connect <network>` is enough. When the connection drops, the daemon connects again and returns to the channels.
+- `/join <channel>`, `/query <nick>`, `/help` for the others, and `/quit` to close only the interface.
+- Page Up and Page Down move in the log, Ctrl+N and Ctrl+P change the conversation, and `/log` shows every line as it
+  was on the network.
+
+## Configuration
+
+The daemon, in `~/.config/crust`, besides `user` and `servers`:
+
+- `listen`: address for the interfaces, `127.0.0.1:7667` by default
+- `max_lines`: the most lines of the log in each answer, 1000 by default
+- `allowed_origins`: sites whose pages may connect, such as `["https://irc.example.org"]`
+
+The terminal interface, in `~/.config/crust-tui`. Everything is optional:
+
+```json
+{
+  "url": "ws://127.0.0.1:7667/ws",
+  "token": "...",
+  "days": 7,
+  "page": 200
+}
+```
+
+- `token`: the content of `~/.local/share/crust/token` in the computer of the daemon. Not needed if it is the same one.
+- `days`: how much of the log to load when connecting
+- `page`: how many more lines to load when going back
+
+**The token gives access to the whole log and to your IRC connection.** To use the daemon from another computer, do
+not open its port: put a proxy with TLS in front of it, and use `wss://` in `url`. In nginx:
+
+```nginx
+location /ws {
+    proxy_pass http://127.0.0.1:7667;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 90s;
+}
+```
 
 ## Logging in automatically
 
-Add the server to `~/.config/crust`, next to `user`. The `address` must be the one of the network.
+Add the login to the network in `~/.config/crust`, then restart the daemon. Clients never see it.
 
 ```json
 "servers": [
@@ -23,6 +85,7 @@ Add the server to `~/.config/crust`, next to `user`. The `address` must be the o
     "name": "Libera",
     "address": "irc.libera.chat",
     "port": 6697,
+    "tls": true,
     "auth": { "method": "sasl", "account": "myaccount", "password": "mypassword" }
   }
 ]
@@ -42,6 +105,7 @@ never shown, such as `PING` and malformed lines. Nothing is ever deleted.
 - `connections` has one row for each connection.
 - `lines` has one row for each line, received (`direction` is `in`) or sent (`out`), both as it was (`line`) and
   parsed (`nick`, `command`, `params`...). When the text is not valid UTF-8, `raw` has the original bytes.
+- `conversations` and `conversation_lines` tell the conversations of each line, and its number in each one.
 
 Passwords you send to the server or to services such as NickServ and Q are replaced with `***`.
 
@@ -52,3 +116,6 @@ FROM lines
 WHERE command = 'PRIVMSG' AND params ->> 0 = '#channel'
 ORDER BY id;
 ```
+
+The terminal interface keeps a copy of what it has shown in `~/.cache/crust-tui/log.db`. It is checked against the
+daemon, and can be deleted.
