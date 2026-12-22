@@ -5,7 +5,7 @@ use crate::{impl_dirty, impl_resize};
 use crossterm::cursor::MoveTo;
 use crossterm::style::Print;
 use crossterm::QueueableCommand;
-use message::Message;
+use message::ChatMessage;
 use std::io;
 
 pub mod message;
@@ -13,7 +13,7 @@ pub mod message;
 pub struct Chat {
     pub pos: Point,
     size: Size,
-    content: Vec<Message>,
+    content: Vec<ChatMessage>,
     dirty: bool,
 }
 
@@ -40,16 +40,16 @@ impl Draw for Chat {
             let mut screen: Vec<String> = Vec::new();
             for item in self.content.clone().iter_mut() {
                 match item {
-                    Message::Info { message } => {
+                    ChatMessage::Info { message } => {
                         let mut lines: Vec<String> = split_lines_with_max_len(&message, self.size.width as usize);
                         screen.append(&mut lines);
                     }
-                    Message::FromUser { .. } => {}
-                    Message::Join { .. } => {}
-                    Message::Leave { .. } => {}
-                    Message::Quick { .. } => {}
-                    Message::ChangeDay { .. } => {}
-                    Message::Mode { .. } => {}
+                    ChatMessage::FromUser { .. } => {}
+                    ChatMessage::Join { .. } => {}
+                    ChatMessage::Leave { .. } => {}
+                    ChatMessage::Quick { .. } => {}
+                    ChatMessage::ChangeDay { .. } => {}
+                    ChatMessage::Mode { .. } => {}
                 }
             }
             if screen.len() > self.size.height as usize {

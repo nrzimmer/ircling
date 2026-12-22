@@ -173,7 +173,9 @@ impl Window {
     pub fn run(&mut self) -> io::Result<()> {
         while self.poll() {
             //Poll Client
-            self.client.borrow_mut().poll().iter().for_each(|s| self.chat.append(s.clone()));
+            self.client.borrow_mut().poll().iter().for_each(|s| {
+                self.chat.append(s.to_string());
+            });
 
             self.draw()?;
 
@@ -249,8 +251,10 @@ impl Window {
                         if self.client.borrow().is_connected() {
                             // This is a message
                             // Send it to WarPigs (for now)
-                            let msg = self.client.borrow_mut().send_message("WarPigs".to_string(), command);
-                            self.chat.append(msg);
+                            // The client echoes it as an event
+                            if let Err(e) = self.client.borrow_mut().send_message("#WarPigs", &command) {
+                                self.chat.append(e.to_string());
+                            }
                         } else {
                             self.chat.append("Not connected".into());
                         }

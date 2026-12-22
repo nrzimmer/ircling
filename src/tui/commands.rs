@@ -98,7 +98,7 @@ impl CommandParser {
         let chunks: Vec<&str> = argument.split(' ').filter(|s| !s.is_empty()).collect();
         match &chunks[..] {
             &[channel] => {
-                self.client.borrow_mut().join(channel);
+                let _ = self.client.borrow_mut().join(channel);
             }
             _ => {
                 return Err(InvalidParameters);

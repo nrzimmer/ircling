@@ -1,7 +1,7 @@
 use crate::client::UserInfo;
 
 #[derive(Clone)]
-pub enum Message {
+pub enum ChatMessage {
     FromUser { user: UserInfo, text: String },
     Join { user: UserInfo },
     Leave { user: UserInfo, reason: String },
@@ -11,14 +11,14 @@ pub enum Message {
     Info { message: String },
 }
 
-impl From<&str> for Message {
+impl From<&str> for ChatMessage {
     fn from(value: &str) -> Self {
-        Message::Info { message: value.to_string() }
+        ChatMessage::Info { message: value.to_string() }
     }
 }
 
-impl From<String> for Message {
+impl From<String> for ChatMessage {
     fn from(value: String) -> Self {
-        Message::Info { message: value.to_string() }
+        ChatMessage::Info { message: value.to_string() }
     }
 }

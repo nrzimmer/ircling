@@ -9,6 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 mod app;
+// The interface does not use everything the client offers yet
+#[allow(dead_code, unused_imports)]
 mod client;
 mod config;
 mod tui;
@@ -32,7 +34,14 @@ pub fn main() -> Result<(), usize> {
     };
 
     let ref user = config.user.unwrap();
-    let client = Client::new(UserInfo::new(user.nicknames.iter().next().unwrap().clone(), user.username.clone(), user.realname.clone()).unwrap());
+    let user_info = match UserInfo::new(user.nicknames[0].clone(), user.username.clone(), user.realname.clone()) {
+        Ok(user_info) => user_info,
+        Err(e) => {
+            eprintln!("Invalid config provided: {e}");
+            return Err(1);
+        }
+    };
+    let client = Client::new(user_info, user.nicknames[1..].to_vec());
 
     thread::sleep(Duration::from_millis(1000));
     let (w, h) = terminal::size().unwrap();
