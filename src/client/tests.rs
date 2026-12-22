@@ -1,14 +1,21 @@
 //! The client against a scripted server on the loopback interface.
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
+
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 use super::*;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
 struct Server {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Box<dyn ReadWrite>>,
 }
 
 impl Server {
@@ -46,7 +53,7 @@ fn connect(client: &mut Client) -> Server {
     let (stream, _) = listener.accept().unwrap();
     stream.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
     let mut server = Server {
-        reader: BufReader::new(stream),
+        reader: BufReader::new(Box::new(stream)),
     };
     server.expect(client, "NICK me");
     server.expect(client, "USER user 0 * :Real Name");
@@ -275,4 +282,107 @@ fn real_server() {
     a.quit("done").unwrap();
     poll_until(&mut a, |c, _| !c.is_connected());
     poll_until(&mut b, |c, _| c.channel("#crust-test").unwrap().members().count() == 1);
+}
+
+/// Client and server configurations with a new certificate for `localhost`, trusted by the client.
+fn tls_configs() -> (Arc<ClientConfig>, Arc<ServerConfig>) {
+    let certified = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certified.cert.der().clone()).unwrap();
+    let key = PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der());
+    let server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key.into())
+        .unwrap();
+    (stream::config_with_roots(roots).unwrap(), Arc::new(server))
+}
+
+/// Serves one TLS connection on a thread, ignoring the content, and returns the port.
+fn serve_tls(config: Arc<ServerConfig>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
+        let _ = io::copy(&mut tls, &mut io::sink());
+    });
+    port
+}
+
+#[track_caller]
+fn expect_tls_failure(client: &mut Client, host: &str, port: u16, expected: &str) {
+    client.connect_tls(host, port).unwrap();
+    let events = poll_until(client, |_, events| matches!(events.last(), Some(Event::Disconnected { .. })));
+    let reason = events.last().unwrap().to_string();
+    assert!(reason.contains(expected), "{reason}");
+}
+
+#[test]
+fn talks_over_tls() {
+    let (client_config, server_config) = tls_configs();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = new_client(&[]);
+    client.set_tls_config(Some(client_config));
+    client.connect_tls("localhost", listener.local_addr().unwrap().port()).unwrap();
+
+    let (tcp, _) = listener.accept().unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    let tls = StreamOwned::new(ServerConnection::new(server_config).unwrap(), tcp);
+    let mut server = Server {
+        reader: BufReader::new(Box::new(tls)),
+    };
+    server.expect(&mut client, "NICK me");
+    server.expect(&mut client, "USER user 0 * :Real Name");
+    assert!(client.is_tls());
+
+    // More than a TLS record and than one read
+    let motd = format!(":srv 372 me :{}\n", "x".repeat(400)).repeat(100);
+    server.send(&format!(":srv 001 me :Welcome\n{motd}"));
+    poll_until(&mut client, |_, events| {
+        events.iter().filter(|e| e.to_string().starts_with("xxx")).count() == 100
+    });
+    client.send_message("a", "secret").unwrap();
+    server.expect(&mut client, "PRIVMSG a :secret");
+
+    // Closing without the TLS goodbye is not an error
+    drop(server);
+    let events = poll_until(&mut client, |c, _| !c.is_connected());
+    assert_eq!(events.last().unwrap().to_string(), "Disconnected: Connection closed by the server");
+}
+
+#[test]
+fn refuses_an_untrusted_certificate() {
+    let (_, server_config) = tls_configs();
+    let port = serve_tls(server_config);
+    // Default configuration: the authorities of the system
+    expect_tls_failure(&mut new_client(&[]), "localhost", port, "certificate");
+}
+
+#[test]
+fn refuses_a_certificate_for_another_host() {
+    let (client_config, server_config) = tls_configs();
+    let port = serve_tls(server_config);
+    let mut client = new_client(&[]);
+    client.set_tls_config(Some(client_config));
+    expect_tls_failure(&mut client, "127.0.0.1", port, "certificate");
+}
+
+#[test]
+fn reports_a_server_without_tls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || listener.accept().unwrap().0.write_all(b"NOTICE * :Looking up your hostname\r\n"));
+    expect_tls_failure(&mut new_client(&[]), "localhost", port, "TLS handshake failed");
+    assert!(new_client(&[]).connect_tls("not a host", 1).is_err());
+}
+
+/// Only the handshake, nothing is sent: `CRUST_TEST_TLS_HOST=irc.libera.chat cargo test system_authorities -- --ignored`
+#[test]
+#[ignore]
+fn system_authorities() {
+    let host = std::env::var("CRUST_TEST_TLS_HOST").expect("CRUST_TEST_TLS_HOST not set");
+    let name = ServerName::try_from(host.clone()).unwrap();
+    assert!(Stream::open_tls((host, 6697), name, None).unwrap().is_tls());
 }

@@ -5,10 +5,16 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+use rustls::ClientConfig;
+
+use stream::Stream;
 
 pub use message::{ServerMessage, Source};
 pub use repliestypes::Replies;
@@ -17,6 +23,7 @@ pub use state::{Channel, Member, ServerFeatures};
 mod message;
 mod repliestypes;
 mod state;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +31,6 @@ mod tests;
 const MAX_LINE: usize = 512;
 /// A server sending this much without a line break is not speaking IRC.
 const MAX_PENDING_INPUT: usize = 64 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Silence before we ask the server if it is alive, and how long it has to answer.
 const IDLE_BEFORE_PING: Duration = Duration::from_secs(120);
 const PING_TIMEOUT: Duration = Duration::from_secs(60);
@@ -121,7 +127,7 @@ impl fmt::Display for Event {
 }
 
 struct Link {
-    stream: TcpStream,
+    stream: Stream,
     input: Vec<u8>,
     output: Vec<u8>,
     last_received: Instant,
@@ -130,8 +136,8 @@ struct Link {
 }
 
 impl Link {
-    fn new(stream: TcpStream) -> io::Result<Self> {
-        stream.set_nonblocking(true)?;
+    fn new(stream: Stream) -> io::Result<Self> {
+        stream.set_nonblocking()?;
         Ok(Self {
             stream,
             input: Vec::new(),
@@ -160,7 +166,10 @@ impl Link {
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        match self.stream.flush() {
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Reads what is available. The lines are valid even when there is a reason to disconnect.
@@ -215,7 +224,7 @@ impl Link {
 
 enum Connection {
     Disconnected,
-    Connecting(Receiver<io::Result<TcpStream>>),
+    Connecting(Receiver<io::Result<Stream>>),
     Open(Link),
 }
 
@@ -224,6 +233,7 @@ pub struct Client {
     user_info: UserInfo,
     alternative_nicks: Vec<String>,
     password: Option<String>,
+    tls_config: Option<Arc<ClientConfig>>,
 
     // Everything below belongs to the current connection
     nick: String,
@@ -249,6 +259,7 @@ impl Client {
             user_info,
             alternative_nicks,
             password: None,
+            tls_config: None,
             user_host: None,
             nick_attempts: 0,
             registered: false,
@@ -269,8 +280,25 @@ impl Client {
         Ok(())
     }
 
-    /// Starts connecting. The result arrives as [`Event::Registered`] or [`Event::Disconnected`].
+    /// Replaces the default TLS configuration, for example to trust a private authority.
+    pub fn set_tls_config(&mut self, config: Option<Arc<ClientConfig>>) {
+        self.tls_config = config;
+    }
+
+    /// Starts connecting, without encryption. The result arrives as [`Event::Registered`] or [`Event::Disconnected`].
     pub fn connect<A: ToSocketAddrs + Send + 'static>(&mut self, addr: A) -> Result {
+        self.start_connecting(move || Stream::open(addr))
+    }
+
+    /// Like [`Client::connect`], but with TLS. Fails if the certificate is not valid for `host`.
+    pub fn connect_tls(&mut self, host: &str, port: u16) -> Result {
+        let name = ServerName::try_from(host.to_string()).map_err(|_| ClientError::InvalidParameter(host.to_string()))?;
+        let addr = (host.to_string(), port);
+        let config = self.tls_config.clone();
+        self.start_connecting(move || Stream::open_tls(addr, name, config))
+    }
+
+    fn start_connecting(&mut self, open: impl FnOnce() -> io::Result<Stream> + Send + 'static) -> Result {
         if !matches!(self.connection, Connection::Disconnected) {
             return Err(ClientError::AlreadyConnected);
         }
@@ -280,10 +308,10 @@ impl Client {
         self.features = ServerFeatures::default();
         self.flood_clock = Instant::now();
 
-        // Name resolution and connect() block, so they get their own thread
+        // Name resolution, connect() and the TLS handshake block, so they get their own thread
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let _ = sender.send(open_stream(addr));
+            let _ = sender.send(open());
         });
         self.connection = Connection::Connecting(receiver);
         self.events.push(Event::Connecting);
@@ -292,6 +320,11 @@ impl Client {
 
     pub fn is_connected(&self) -> bool {
         matches!(self.connection, Connection::Open(_))
+    }
+
+    /// Whether the current connection is encrypted.
+    pub fn is_tls(&self) -> bool {
+        matches!(&self.connection, Connection::Open(link) if link.stream.is_tls())
     }
 
     pub fn is_registered(&self) -> bool {
@@ -746,17 +779,6 @@ impl Drop for Client {
             let _ = link.flush();
         }
     }
-}
-
-fn open_stream(addr: impl ToSocketAddrs) -> io::Result<TcpStream> {
-    let mut error = io::Error::new(ErrorKind::NotFound, "Address not found");
-    for addr in addr.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => error = e,
-        }
-    }
-    Err(error)
 }
 
 /// IRC doesn't define an encoding. What is not UTF-8 is most likely Latin-1.
