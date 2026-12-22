@@ -198,7 +198,6 @@ fn listener() -> (TcpListener, u16) {
 fn joined(home: &Home, listener: &TcpListener) -> (Daemon, Irc, Client, u64) {
     let daemon = home.start();
     let (mut client, _) = Client::connect(&daemon);
-    client.request(Command::Connect { network: "net".into() }).unwrap();
     let mut irc = Irc::accept(listener);
     irc.welcome();
     let join = Command::Join {
@@ -375,6 +374,46 @@ fn goes_back_to_the_channels_after_a_restart() {
 }
 
 #[test]
+fn follows_the_configuration_without_clients() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    let path = home.0.join("config");
+    let mut config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["servers"][0]["channels"] = serde_json::json!(["#chan", "secret key"]);
+    fs::write(&path, config.to_string()).unwrap();
+
+    let daemon = home.start();
+    let mut irc = Irc::accept(&listener);
+    irc.welcome();
+    irc.expect("JOIN #secret key");
+    irc.accept_join("#chan");
+    let (mut client, hello) = Client::connect(&daemon);
+    let id = hello.conversations.iter().find(|c| c.name == "#chan").unwrap().id;
+    // Leaving is only until the next connection
+    let leave = Command::Part {
+        conversation: id,
+        reason: String::new(),
+    };
+    client.request(leave).unwrap();
+    irc.expect("PART #chan");
+    irc.send(":me!u@h PART #chan\n");
+    client.wait_conversation(|c| c.id == id && !c.joined);
+    drop(irc);
+    let mut irc = Irc::accept(&listener);
+    irc.welcome();
+    irc.expect("JOIN #secret key");
+    irc.expect("JOIN #chan");
+
+    // Who disconnects wants to stay so, even after a restart
+    client.request(Command::Disconnect).unwrap();
+    daemon.stop();
+    let daemon = home.start();
+    let (_, hello) = Client::connect(&daemon);
+    assert_eq!(hello.status, Default::default());
+    daemon.stop();
+}
+
+#[test]
 fn insists_on_channels_that_refuse() {
     let (listener, port) = listener();
     let home = Home::new(port, 1000);
@@ -467,8 +506,15 @@ fn only_talks_to_who_has_the_token() {
     // A malformed request is answered, and doesn't end the connection
     let (mut client, _) = Client::connect(&daemon);
     client.socket.send(Frame::text(r#"{"id":77,"request":{"type":"dance"}}"#)).unwrap();
+    let answer = loop {
+        // The daemon is also trying to connect
+        match client.receive() {
+            Message::Event { .. } => {}
+            answer => break answer,
+        }
+    };
     assert!(matches!(
-        client.receive(),
+        answer,
         Message::Error {
             id: Some(77),
             code: ErrorCode::Invalid,

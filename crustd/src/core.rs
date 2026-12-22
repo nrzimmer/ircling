@@ -94,16 +94,20 @@ pub struct Core {
 
 impl Core {
     pub fn new(config_path: PathBuf, max_lines: u64, store: Store) -> rusqlite::Result<Self> {
-        let status = Status {
-            network: store.meta("network")?,
-            ..Default::default()
+        // Goes back to where it was, or to the first network if no client ever chose. Empty is to stay disconnected.
+        let network = match store.meta("network")? {
+            Some(network) => Some(network).filter(|network| !network.is_empty()),
+            None => Config::load(&config_path)
+                .ok()
+                .flatten()
+                .and_then(|config| Some(config.servers.first()?.name.clone())),
         };
+        let status = Status { network, ..Default::default() };
         Ok(Self {
             config_path,
             max_lines,
             store,
             sessions: HashMap::new(),
-            // Goes back to where it was
             retry: status.network.is_some().then(Instant::now),
             status,
             active: None,
@@ -264,7 +268,7 @@ impl Core {
             Command::Hello { .. } => return Err((ErrorCode::Invalid, "Already greeted".to_string())),
             Command::Connect { network } => self.connect(&network)?,
             Command::Disconnect => {
-                self.store.set_meta("network", None).map_err(internal)?;
+                self.store.set_meta("network", Some("")).map_err(internal)?;
                 self.hang_up();
                 self.retry = None;
                 self.update_status(|status| *status = Status::default());
@@ -524,6 +528,9 @@ impl Core {
                         status.nick = Some(nick);
                         status.problem = None;
                     });
+                    if let Err(e) = self.want_configured_channels() {
+                        eprintln!("Failed to prepare the channels: {e}");
+                    }
                     self.rejoin_wait = MIN_REJOIN;
                     self.rejoin();
                 }
@@ -572,6 +579,32 @@ impl Core {
             status.problem = Some(reason);
         });
         self.schedule_retry();
+    }
+
+    /// The channels in the configuration are joined in every connection, even if we had left them.
+    fn want_configured_channels(&mut self) -> rusqlite::Result<()> {
+        let config = match self.load_config() {
+            Ok(config) => config,
+            // Already reported when connecting
+            Err(_) => return Ok(()),
+        };
+        let network = self.status.network.clone().unwrap_or_default();
+        let (Some(server), Some(active)) = (config.server(&network), &self.active) else {
+            return Ok(());
+        };
+        let features = active.client.features().clone();
+        for channel in &server.channels {
+            let mut words = channel.split_whitespace();
+            let Some(name) = words.next() else { continue };
+            let name = if features.is_channel(name) { name.to_string() } else { format!("#{name}") };
+            let Some(id) = self.store.open_conversation(&name, Kind::Channel, |name| features.fold(name))? else {
+                continue;
+            };
+            let old_key = self.store.conversation(id)?.and_then(|conversation| conversation.join_key);
+            self.store.set_wanted(id, true, words.next().or(old_key.as_deref()))?;
+            self.broadcast_conversation(id)?;
+        }
+        Ok(())
     }
 
     /// Joins again the channels we were in, and keeps trying the ones that refuse.

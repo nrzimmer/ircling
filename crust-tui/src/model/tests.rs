@@ -39,8 +39,6 @@ impl Setup {
         let daemon = Daemon::start(folder.join("config"), &folder).unwrap();
 
         let mut tui = Tui::new(&folder, &daemon, 50);
-        tui.model.act(Command::Connect { network: "Net".into() });
-        tui.flush();
         let irc = BufReader::new(listener.accept().unwrap().0);
         irc.get_ref().set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut setup = Self {

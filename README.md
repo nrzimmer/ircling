@@ -35,7 +35,28 @@ Then open `crust-tui`:
 
 ## Configuration
 
-The daemon, in `~/.config/crust`, besides `user` and `servers`:
+The daemon, in `~/.config/crust`:
+
+```json
+{
+  "user": { "nicknames": ["me", "me_"], "username": "me", "realname": "Me" },
+  "servers": [
+    {
+      "name": "Libera",
+      "address": "irc.libera.chat",
+      "port": 6697,
+      "tls": true,
+      "channels": ["#channel", "#secret key"]
+    }
+  ]
+}
+```
+
+It connects to the first server as soon as it starts, without waiting for an interface. After a `/connect` to another
+one, it goes back to that one, and after `/disconnect` it stays disconnected. The `channels` are joined in every
+connection, besides the ones you were in, so to leave one of them for good take it out of the file.
+
+There are also:
 
 - `listen`: address for the interfaces, `127.0.0.1:7667` by default
 - `max_lines`: the most lines of the log in each answer, 1000 by default

@@ -41,6 +41,9 @@ pub struct Server {
     /// Account to log in to when connecting
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
+    /// Channels to join in every connection, besides the ones we were in. May have a key after a space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
 }
 
 impl Server {
@@ -57,6 +60,7 @@ impl Server {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Config {
     pub user: User,
+    /// The daemon connects to the first one, until a client chooses another
     #[serde(default)]
     pub servers: Vec<Server>,
     /// Where clients connect. Put a proxy with TLS in front instead of opening it to the network.
@@ -128,8 +132,9 @@ impl Config {
     /// Adds a network or changes the one with this name. The login only stays for the same address.
     pub fn set_network(&mut self, network: Network) {
         let old = self.servers.iter().position(|server| server.name.eq_ignore_ascii_case(&network.name));
-        let auth = old
-            .map(|i| self.servers.remove(i))
+        let old_server = old.map(|i| self.servers.remove(i));
+        let channels = old_server.as_ref().map(|old| old.channels.clone()).unwrap_or_default();
+        let auth = old_server
             .filter(|old| old.address.eq_ignore_ascii_case(&network.address))
             .and_then(|old| old.auth);
         let server = Server {
@@ -138,6 +143,7 @@ impl Config {
             port: network.port,
             tls: network.tls,
             auth,
+            channels,
         };
         self.servers.insert(old.unwrap_or(self.servers.len()), server);
     }
