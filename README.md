@@ -124,6 +124,16 @@ Then open it and enter the token, which stays in that browser. In a phone, "Add 
 app. F1 or Help has the keys and commands, which are the same ones of `crust-tui`. To change the token, erase the file of
 the old one and restart the daemon: every client needs the new one.
 
+To use it only in the same computer, put `http://localhost:8080` in `allowed_origins`, restart the daemon, and serve it
+with a container:
+
+```sh
+podman run -d --rm --name crust-web --network host --security-opt label=disable \
+  -v "$PWD/crust-web/public:/var/www/crust:ro" \
+  -v "$PWD/crust-web/nginx.local.conf:/etc/nginx/conf.d/default.conf:ro" \
+  docker.io/library/nginx:1.24-alpine
+```
+
 Its tests are `node --test crust-web/test/web.test.mjs`.
 
 ## Logging in automatically
