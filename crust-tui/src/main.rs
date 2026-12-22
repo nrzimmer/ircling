@@ -51,6 +51,7 @@ fn run() -> Result<(), String> {
 
 fn restore() {
     let _ = stdout().execute(DisableMouseCapture);
+    let _ = tui::links::set_pointer(&mut stdout(), false);
     let _ = stdout().execute(LeaveAlternateScreen);
     let _ = stdout().execute(cursor::Show);
     let _ = terminal::disable_raw_mode();

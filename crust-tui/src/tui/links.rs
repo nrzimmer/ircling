@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::thread;
 
-use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
+use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::QueueableCommand;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -96,8 +96,8 @@ pub fn locate(text: &str, rows: &[String], indent: usize, part: &Range<usize>) -
     found
 }
 
-/// The nick, or something like it, in a column of a text.
-pub fn word_at(text: &str, column: usize) -> Option<&str> {
+/// The nick, or something like it, in a column of a text, and all of its columns.
+pub fn word_at(text: &str, column: usize) -> Option<(&str, Range<usize>)> {
     let is_nick = |ch: char| ch.is_alphanumeric() || "_-[]\\`^{}|".contains(ch);
     let mut used = 0;
     let (position, ch) = text.char_indices().find(|(_, ch)| {
@@ -111,40 +111,63 @@ pub fn word_at(text: &str, column: usize) -> Option<&str> {
         .rfind(|ch| !is_nick(ch))
         .map_or(0, |i| i + text[i..].chars().next().map_or(0, char::len_utf8));
     let end = text[position..].find(|ch| !is_nick(ch)).map_or(text.len(), |i| position + i);
-    Some(&text[start..end])
+    let first = text[..start].width();
+    let word = &text[start..end];
+    Some((word, first..first + word.width()))
 }
 
-/// Draws a text in exactly `width` columns. Its links are told to the terminal, which can open them by itself
-/// and has no other way to know the whole address of one that is broken in rows or cut.
-pub fn draw(out: &mut impl QueueableCommand, text: &str, width: usize, color: Color, marks: &[Mark]) -> io::Result<()> {
+/// Draws a text in exactly `width` columns, with the ones in `hovered` underlined. Its links are told to the
+/// terminal, which can open them by itself and has no other way to know the whole address of one that is broken
+/// in rows or cut.
+pub fn draw(out: &mut impl QueueableCommand, text: &str, width: usize, color: Color, marks: &[Mark], hovered: Option<&Range<usize>>) -> io::Result<()> {
     out.queue(SetForegroundColor(color))?;
-    let mut rest = fit(text, width);
+    let mut link = None;
+    let mut underlined = false;
+    let mut part = String::new();
     let mut column = 0;
-    for mark in marks {
-        let Target::Url { id, url } = &mark.target else { continue };
-        let after = rest.split_off(byte_of(&rest, mark.columns.start.saturating_sub(column)));
-        out.queue(Print(rest))?;
-        rest = after;
-        let after = rest.split_off(byte_of(&rest, mark.columns.len()));
-        if !rest.is_empty() {
-            out.queue(Print(format!("\x1b]8;id={id};{}\x1b\\{rest}\x1b]8;;\x1b\\", encode(url))))?;
+    for ch in fit(text, width).chars() {
+        let link_here = marks.iter().find_map(|mark| match &mark.target {
+            Target::Url { id, url } if mark.columns.contains(&column) => Some((id, url)),
+            _ => None,
+        });
+        let underlined_here = hovered.is_some_and(|columns| columns.contains(&column));
+        if link_here != link || underlined_here != underlined {
+            out.queue(Print(std::mem::take(&mut part)))?;
         }
-        rest = after;
-        column = mark.columns.end;
+        if link_here != link {
+            link = link_here;
+            out.queue(Print(link_sequence(link)))?;
+        }
+        if underlined_here != underlined {
+            underlined = underlined_here;
+            out.queue(SetAttribute(if underlined { Attribute::Underlined } else { Attribute::NoUnderline }))?;
+        }
+        part.push(ch);
+        column += ch.width().unwrap_or(0);
     }
-    out.queue(Print(rest))?;
+    out.queue(Print(part))?;
+    if link.is_some() {
+        out.queue(Print(link_sequence(None)))?;
+    }
+    // Also the underline
     out.queue(ResetColor)?;
     Ok(())
 }
 
-fn byte_of(text: &str, column: usize) -> usize {
-    let mut used = 0;
-    let found = text.char_indices().find(|(_, ch)| {
-        let start = used;
-        used += ch.width().unwrap_or(0);
-        start >= column
-    });
-    found.map_or(text.len(), |(i, _)| i)
+/// What starts a link, or ends it.
+fn link_sequence(link: Option<(&String, &Rc<str>)>) -> String {
+    match link {
+        Some((id, url)) => format!("\x1b]8;id={id};{}\x1b\\", encode(url)),
+        None => "\x1b]8;;\x1b\\".to_string(),
+    }
+}
+
+/// Asks for a mouse pointer that tells that there is something to click, or for the normal one. Terminals that
+/// don't know it, such as Alacritty, ignore it.
+pub fn set_pointer(out: &mut impl QueueableCommand, is_clickable: bool) -> io::Result<()> {
+    let shape = if is_clickable { "pointer" } else { "" };
+    out.queue(Print(format!("\x1b]22;{shape}\x1b\\")))?;
+    Ok(())
 }
 
 /// The escape sequence only accepts printable ASCII.
@@ -196,6 +219,16 @@ mod tests {
     use super::*;
     use crate::tui::text::wrap;
 
+    fn byte_of(text: &str, column: usize) -> usize {
+        let mut used = 0;
+        let found = text.char_indices().find(|(_, ch)| {
+            let start = used;
+            used += ch.width().unwrap_or(0);
+            start >= column
+        });
+        found.map_or(text.len(), |(i, _)| i)
+    }
+
     #[test]
     fn finds_urls() {
         let find = |text: &'static str| find_urls(text).into_iter().map(|part| &text[part]).collect::<Vec<_>>();
@@ -223,23 +256,28 @@ mod tests {
     #[test]
     fn finds_words() {
         let text = "<é> [a]_b: 漢 x";
-        assert_eq!(word_at(text, 1), Some("é"));
+        assert_eq!(word_at(text, 1), Some(("é", 1..2)));
         assert_eq!(word_at(text, 0), None);
-        assert_eq!((word_at(text, 4), word_at(text, 8)), (Some("[a]_b"), Some("[a]_b")));
-        assert_eq!((word_at(text, 9), word_at(text, 14), word_at(text, 50)), (None, Some("x"), None));
+        assert_eq!((word_at(text, 4), word_at(text, 8)), (Some(("[a]_b", 4..9)), Some(("[a]_b", 4..9))));
+        assert_eq!((word_at(text, 9), word_at(text, 14), word_at(text, 50)), (None, Some(("x", 14..15)), None));
+        assert_eq!(word_at(text, 12), Some(("漢", 11..13)));
+    }
+
+    fn drawn(text: &str, width: usize, hovered: Option<Range<usize>>) -> String {
+        let mut out = Vec::new();
+        draw(&mut out, text, width, Color::Reset, &mark_urls(text, "1"), hovered.as_ref()).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     #[test]
     fn draws_links() {
         let text = "a http://b/é c";
-        let mut out = Vec::new();
-        draw(&mut out, text, 16, Color::Reset, &mark_urls(text, "1")).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let out = drawn(text, 16, None);
         assert!(out.contains("a \x1b]8;id=1-0;http://b/%C3%A9\x1b\\http://b/é\x1b]8;;\x1b\\ c  "), "{out:?}");
         // Cut in the middle, still has the whole address
-        let mut out = Vec::new();
-        draw(&mut out, text, 7, Color::Reset, &mark_urls(text, "1")).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let out = drawn(text, 7, None);
         assert!(out.contains(";http://b/%C3%A9\x1b\\http:\x1b]8;;"), "{out:?}");
+        let out = drawn("ab 漢 c", 8, Some(3..5));
+        assert!(out.contains("ab \x1b[4m漢\x1b[24m c "), "{out:?}");
     }
 }

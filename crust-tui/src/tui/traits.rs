@@ -12,6 +12,7 @@ pub trait Resize {
 
 pub trait Dirty {
     fn dirty(&mut self);
+    fn is_dirty(&self) -> bool;
 }
 
 #[macro_export]
@@ -34,6 +35,10 @@ macro_rules! impl_dirty {
         impl Dirty for $struct_name {
             fn dirty(&mut self) {
                 self.dirty = true;
+            }
+
+            fn is_dirty(&self) -> bool {
+                self.dirty
             }
         }
     };

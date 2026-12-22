@@ -1,10 +1,13 @@
 use std::io;
 
+use unicode_width::UnicodeWidthStr;
+
 use crossterm::cursor::MoveTo;
-use crossterm::style::{Color, Print, Stylize};
+use crossterm::style::Color;
 use crossterm::QueueableCommand;
 
 use crate::tui::constants::MIN_BUFFER_LIST_WIDTH;
+use crate::tui::links;
 use crate::tui::position::{Point, Size};
 use crate::tui::text::fit;
 use crate::tui::traits::Draw;
@@ -14,6 +17,8 @@ pub struct BufferList {
     pub pos: Point,
     pub size: Size,
     list: Vec<Item>,
+    /// The position in the list of what is under the mouse
+    hovered: Option<usize>,
     dirty: bool,
 }
 
@@ -31,6 +36,7 @@ impl BufferList {
             pos: (0, 0).into(),
             size: (MIN_BUFFER_LIST_WIDTH, height).into(),
             list: Vec::new(),
+            hovered: None,
             dirty: true,
         }
     }
@@ -52,6 +58,14 @@ impl BufferList {
         let inside = (self.pos.x..self.pos.x + self.size.width).contains(&x) && (self.pos.y..self.pos.y + self.size.height).contains(&y);
         let i = self.first() + y.checked_sub(self.pos.y)? as usize;
         (inside && i < self.list.len()).then_some(i)
+    }
+
+    /// Shows what is under the mouse, and tells if there is something.
+    pub fn hover(&mut self, x: u16, y: u16) -> bool {
+        let hovered = self.at(x, y);
+        self.dirty |= self.hovered != hovered;
+        self.hovered = hovered;
+        self.hovered.is_some()
     }
 
     /// The number of its shortcut, the name and how many are unread.
@@ -76,7 +90,9 @@ impl Draw for BufferList {
                     None => (Color::Reset, String::new()),
                 };
                 out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
-                out.queue(Print(fit(&text, self.size.width as usize).with(color)))?;
+                let name = 2..2 + self.list.get(i_list).map_or(0, |item| item.name.width());
+                let hovered = Some(&name).filter(|_| self.hovered == Some(i_list));
+                links::draw(out, &text, self.size.width as usize, color, &[], hovered)?;
             }
         }
         Ok(())

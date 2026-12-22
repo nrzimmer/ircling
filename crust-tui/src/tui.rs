@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 mod commands;
 mod constants;
-mod links;
+pub mod links;
 mod position;
 mod text;
 mod traits;
@@ -59,6 +59,10 @@ pub struct Window {
     raw: bool,
     /// The last nick clicked, to know when it is a double click
     clicked: Option<(Instant, String)>,
+    /// Where the mouse is, after it moved for the first time
+    mouse_at: Option<(u16, u16)>,
+    /// The mouse is over something to click
+    is_clickable: bool,
 }
 
 macro_rules! set_all_dirty {
@@ -95,6 +99,8 @@ impl Window {
             shown: None,
             raw: false,
             clicked: None,
+            mouse_at: None,
+            is_clickable: false,
         };
         result.resize(width, height);
         result
@@ -186,6 +192,7 @@ impl Window {
         loop {
             // Also sets the pace
             let mut redraw = false;
+            let mouse_before = self.mouse_at;
             let mut wait = Duration::from_millis(16);
             while event::poll(wait).map_err(screen_error)? {
                 wait = Duration::ZERO;
@@ -200,7 +207,10 @@ impl Window {
                             return Ok(());
                         }
                     }
-                    Event::Mouse(mouse) => self.mouse(mouse).map_err(cache_error)?,
+                    Event::Mouse(mouse) => {
+                        self.mouse_at = Some((mouse.column, mouse.row));
+                        self.mouse(mouse).map_err(cache_error)?;
+                    }
                     _ => {}
                 }
             }
@@ -226,6 +236,10 @@ impl Window {
                 let connection = self.connection;
                 // If the thread is gone, so is the program
                 let _ = self.link.outgoing.send(Outgoing { connection, request });
+            }
+            // What is under the mouse also changes when the text moves
+            if (redraw || self.mouse_at != mouse_before) && self.can_draw() {
+                redraw |= self.hover().map_err(screen_error)?;
             }
             if redraw {
                 self.draw().map_err(screen_error)?;
@@ -319,6 +333,29 @@ impl Window {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Shows what can be clicked under the mouse. Returns whether something has to be drawn.
+    fn hover(&mut self) -> io::Result<bool> {
+        let Some((x, y)) = self.mouse_at else { return Ok(false) };
+        let own = self.model.status.nick.as_deref().unwrap_or_default();
+        let members = self.model.current().map(|chat| &chat.members);
+        let is_member = |word: &str| members.is_some_and(|members| members.keys().any(|nick| nick.eq_ignore_ascii_case(word)));
+        // All of them, since the one that the mouse left also changes
+        let over = [
+            self.buffer_list.hover(x, y),
+            self.topic.hover(x, y),
+            self.nicks.hover(x, y, own),
+            self.chat.hover(x, y, own, is_member) && self.help.is_none(),
+        ];
+        let is_clickable = over.contains(&true);
+        let has_changed = is_clickable != self.is_clickable;
+        if has_changed {
+            self.is_clickable = is_clickable;
+            links::set_pointer(&mut self.out, is_clickable)?;
+        }
+        let is_chat_dirty = self.chat.is_dirty() && self.help.is_none();
+        Ok(has_changed || is_chat_dirty || self.buffer_list.is_dirty() || self.topic.is_dirty() || self.nicks.is_dirty())
     }
 
     fn url_at(&self, x: u16, y: u16) -> Option<&str> {

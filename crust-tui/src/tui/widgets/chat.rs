@@ -10,6 +10,7 @@ use crossterm::style::Color;
 use crossterm::QueueableCommand;
 use message::{local_time, ChatMessage};
 use std::io;
+use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
 
 pub mod message;
@@ -33,6 +34,9 @@ pub struct Chat {
     rows: Vec<Row>,
     /// The row at the bottom, or `None` to follow the newest
     anchor: Option<(u64, usize, usize)>,
+    /// Rows of the screen and their columns under the mouse, if there is something to click. A link may have more
+    /// than one.
+    hovered: Vec<(usize, Range<usize>)>,
     dirty: bool,
 }
 
@@ -43,6 +47,7 @@ impl Chat {
             size: (width.saturating_sub(MIN_BUFFER_LIST_WIDTH + MIN_NICK_LIST_WIDTH + 2), height.saturating_sub(3)).into(),
             rows: Vec::new(),
             anchor: None,
+            hovered: Vec::new(),
             dirty: true,
         }
     }
@@ -157,22 +162,53 @@ impl Chat {
 
     /// The address at this point of the screen.
     pub fn url_at(&self, x: u16, y: u16) -> Option<&str> {
+        match &self.mark_at(x, y)?.target {
+            Target::Url { url, .. } => Some(url),
+            Target::Nick(_) => None,
+        }
+    }
+
+    fn mark_at(&self, x: u16, y: u16) -> Option<&Mark> {
         let (row, column) = self.at(x, y)?;
-        row.marks.iter().find_map(|mark| match &mark.target {
-            Target::Url { url, .. } if mark.columns.contains(&column) => Some(&**url),
-            _ => None,
-        })
+        row.marks.iter().find(|mark| mark.columns.contains(&column))
     }
 
     /// The nick at this point of the screen: of who did something, or a word that is one, as told by `is_nick`.
     pub fn nick_at(&self, x: u16, y: u16, is_nick: impl Fn(&str) -> bool) -> Option<&str> {
-        let (row, column) = self.at(x, y)?;
-        let marked = row.marks.iter().find(|mark| mark.columns.contains(&column));
-        match marked.map(|mark| &mark.target) {
-            Some(Target::Nick(nick)) => Some(nick),
-            Some(Target::Url { .. }) => None,
-            None => word_at(&row.text, column).filter(|word| is_nick(word)),
+        self.nick_and_columns(x, y, is_nick).map(|(nick, _)| nick)
+    }
+
+    fn nick_and_columns(&self, x: u16, y: u16, is_nick: impl Fn(&str) -> bool) -> Option<(&str, Range<usize>)> {
+        match self.mark_at(x, y) {
+            Some(mark) => match &mark.target {
+                Target::Nick(nick) => Some((nick, mark.columns.clone())),
+                Target::Url { .. } => None,
+            },
+            None => {
+                let (row, column) = self.at(x, y)?;
+                word_at(&row.text, column).filter(|(word, _)| is_nick(word))
+            }
         }
+    }
+
+    /// Shows what is under the mouse, except `own`, and tells if there is something.
+    pub fn hover(&mut self, x: u16, y: u16, own: &str, is_nick: impl Fn(&str) -> bool) -> bool {
+        let mut hovered = Vec::new();
+        let url = self.mark_at(x, y).filter(|mark| matches!(mark.target, Target::Url { .. }));
+        if let Some(mark) = url {
+            // All the rows of the link
+            for (i, row) in self.visible().iter().enumerate() {
+                let parts = row.marks.iter().filter(|other| other.target == mark.target);
+                hovered.extend(parts.map(|part| (i, part.columns.clone())));
+            }
+        } else if let Some((nick, columns)) = self.nick_and_columns(x, y, is_nick) {
+            if !nick.eq_ignore_ascii_case(own) {
+                hovered.push(((y - self.pos.y) as usize, columns));
+            }
+        }
+        self.dirty |= self.hovered != hovered;
+        self.hovered = hovered;
+        !self.hovered.is_empty()
     }
 
     /// Number of rows up to the bottom of the screen.
@@ -238,7 +274,8 @@ impl Draw for Chat {
                     Some(row) => (row.color, row.text.as_str(), row.marks.as_slice()),
                     None => (Color::Reset, "", Default::default()),
                 };
-                links::draw(out, text, self.size.width as usize, color, marks)?;
+                let hovered = self.hovered.iter().find(|(row, _)| *row == i as usize).map(|(_, columns)| columns);
+                links::draw(out, text, self.size.width as usize, color, marks, hovered)?;
             }
         }
         Ok(())
@@ -318,6 +355,12 @@ mod tests {
         let url = Some("https://example.org/a/long/address/here");
         let rows: Vec<_> = (1..11).filter(|y| chat.url_at(20, *y) == url).collect();
         assert_eq!(rows, [4, 5], "{:?}", chat.rows.iter().map(|row| &row.text).collect::<Vec<_>>());
+        assert!(chat.hover(20, 5, "", is_nick));
+        let hovered: Vec<_> = chat.hovered.iter().map(|(row, _)| *row).collect();
+        assert_eq!(hovered, [3, 4]);
+        assert!(chat.hover(17, 3, "", is_nick));
+        assert_eq!(chat.hovered, [(2, 7..8)]);
+        assert!(!chat.hover(17, 3, "B", is_nick) && chat.hovered.is_empty());
         assert_eq!(
             (chat.url_at(9, 4), chat.url_at(15, 4), chat.url_at(40, 4), chat.url_at(20, 0)),
             (None, None, None, None)

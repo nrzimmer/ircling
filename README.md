@@ -39,6 +39,7 @@ Then open `crust-tui`:
 - To change the conversation, click on it, or use Alt+1 to Alt+0 (the numbers in the list), Alt+Up and Alt+Down, or
   Ctrl+P and Ctrl+N. Alt+A goes to the next one with unread messages.
 - Page Up, Page Down and the wheel move in the log, and `/log` shows every line as it was on the network.
+- What can be clicked is underlined when the mouse is over it.
 - A double click on a nick, in the log or in the list, opens a private conversation.
 - Shift+click opens a link in the browser. Most terminals do it by themselves, with the whole address even if it is
   broken in lines. The others need X and `xdg-open`.
