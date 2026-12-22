@@ -17,6 +17,7 @@ use crust_proto::{
 use tokio::sync::mpsc::Sender;
 
 use crate::config::Config;
+use crate::report::{lasted, say};
 use crate::store::{Record, Store, Stored};
 
 /// How often the IRC connection is checked.
@@ -83,6 +84,8 @@ pub struct Core {
     /// When to try again the channels we should be in and are not
     rejoin: Option<Instant>,
     rejoin_wait: Duration,
+    /// We are leaving because we want to
+    leaving: bool,
     /// Traffic not yet in the log. Normally empty, it only accumulates if writing fails.
     pending: Vec<Record>,
     log_retry: Option<Instant>,
@@ -114,6 +117,7 @@ impl Core {
             retry_wait: MIN_RETRY,
             rejoin: None,
             rejoin_wait: MIN_REJOIN,
+            leaving: false,
             pending: Vec::new(),
             log_retry: None,
             views: HashMap::new(),
@@ -145,6 +149,7 @@ impl Core {
         if self.retry.is_some_and(|at| at <= Instant::now()) {
             self.retry = None;
             if let Err((_, problem)) = self.start() {
+                say(format!("Failed to connect: {problem}"));
                 self.update_status(|status| status.problem = Some(problem));
                 self.schedule_retry();
             }
@@ -167,6 +172,7 @@ impl Core {
         let Some(output) = self.sessions.get(&session) else { return };
         // If a client is too slow, drop it: when it comes back it asks for what it missed
         if output.try_send(encode(message)).is_err() {
+            say(format!("Client {session} is too slow, or gone. Dropping it"));
             self.sessions.remove(&session);
         }
     }
@@ -176,7 +182,13 @@ impl Core {
             return;
         }
         let text = encode(&Message::Event { event });
-        self.sessions.retain(|_, output| output.try_send(text.clone()).is_ok());
+        self.sessions.retain(|session, output| {
+            let sent = output.try_send(text.clone()).is_ok();
+            if !sent {
+                say(format!("Client {session} is too slow, or gone. Dropping it"));
+            }
+            sent
+        });
     }
 
     fn handle(&mut self, input: Input) {
@@ -188,6 +200,11 @@ impl Core {
             Input::Request { session, id, command } => {
                 if !self.sessions.contains_key(&session) {
                     return;
+                }
+                match &command {
+                    Command::Connect { network } => say(format!("Client {session} asked to connect to {network}")),
+                    Command::Disconnect => say(format!("Client {session} asked to disconnect from the network")),
+                    _ => {}
                 }
                 (session, id, self.execute(command))
             }
@@ -478,6 +495,8 @@ impl Core {
         }
         .map_err(client_error)?;
 
+        let tls = if server.tls { " with TLS" } else { "" };
+        say(format!("Connecting to {name} ({}:{}{tls})", server.address, server.port));
         self.retry = None;
         self.active = Some(Active { client, online_since: None });
         self.update_status(|status| {
@@ -491,6 +510,7 @@ impl Core {
     fn hang_up(&mut self) {
         let Some(active) = &mut self.active else { return };
         let _ = active.client.quit("");
+        self.leaving = true;
         let start = Instant::now();
         while let Some(active) = &mut self.active {
             let events = active.client.poll();
@@ -502,11 +522,15 @@ impl Core {
             self.process(events);
             thread::sleep(Duration::from_millis(5));
         }
+        self.leaving = false;
         self.retry = None;
         self.update_status(|status| status.retry_at = None);
     }
 
     fn schedule_retry(&mut self) {
+        if !self.leaving {
+            say(format!("Trying again in {}", lasted(self.retry_wait)));
+        }
         self.retry = Some(Instant::now() + self.retry_wait);
         let retry_at = now() + self.retry_wait.as_millis() as i64;
         self.retry_wait = (self.retry_wait * 2).min(MAX_RETRY);
@@ -520,6 +544,7 @@ impl Core {
                 IrcEvent::Traffic(traffic) => self.pending.push(Record::Line(traffic)),
                 IrcEvent::Connected { host, port, tls } => self.pending.push(Record::Connected { host, port, tls, at: now() }),
                 IrcEvent::Registered { nick } => {
+                    say(format!("Online on {} as {nick}", self.status.network.as_deref().unwrap_or_default()));
                     if let Some(active) = &mut self.active {
                         active.online_since = Some(Instant::now());
                     }
@@ -529,13 +554,19 @@ impl Core {
                         status.problem = None;
                     });
                     if let Err(e) = self.want_configured_channels() {
-                        eprintln!("Failed to prepare the channels: {e}");
+                        say(format!("Failed to prepare the channels: {e}"));
                     }
                     self.rejoin_wait = MIN_REJOIN;
                     self.rejoin();
                 }
-                IrcEvent::Authenticated { account } => self.update_status(|status| status.account = Some(account)),
-                IrcEvent::AuthFailed { reason } => self.update_status(|status| status.problem = Some(format!("Login failed: {reason}"))),
+                IrcEvent::Authenticated { account } => {
+                    say(format!("Logged in as {account}"));
+                    self.update_status(|status| status.account = Some(account));
+                }
+                IrcEvent::AuthFailed { reason } => {
+                    say(format!("Login failed: {reason}"));
+                    self.update_status(|status| status.problem = Some(format!("Login failed: {reason}")));
+                }
                 IrcEvent::Disconnected { reason } => {
                     self.pending.push(Record::Disconnected {
                         reason: reason.clone(),
@@ -552,7 +583,7 @@ impl Core {
         self.write_log();
         if had_traffic && ended.is_none() {
             if let Err(e) = self.update_channels() {
-                eprintln!("Failed to update the channels: {e}");
+                say(format!("Failed to update the channels: {e}"));
             }
         }
         if let Some(reason) = ended {
@@ -561,15 +592,21 @@ impl Core {
     }
 
     fn ended(&mut self, reason: String) {
-        let lasted = self.active.take().and_then(|active| active.online_since).map(|since| since.elapsed());
-        if lasted.is_some_and(|lasted| lasted > STABLE) {
+        let online = self.active.take().and_then(|active| active.online_since).map(|since| since.elapsed());
+        let network = self.status.network.as_deref().unwrap_or_default();
+        match online {
+            Some(time) if self.leaving => say(format!("Left {network} after {}", lasted(time))),
+            Some(time) => say(format!("Lost the connection to {network} after {}: {reason}", lasted(time))),
+            None => say(format!("Failed to connect to {network}: {reason}")),
+        }
+        if online.is_some_and(|time| time > STABLE) {
             self.retry_wait = MIN_RETRY;
         }
         self.join_keys.clear();
         self.rejoin = None;
         for id in std::mem::take(&mut self.views).into_keys() {
             if let Err(e) = self.broadcast_conversation(id) {
-                eprintln!("Failed to read a conversation: {e}");
+                say(format!("Failed to read a conversation: {e}"));
             }
         }
         self.update_status(|status| {
@@ -612,14 +649,16 @@ impl Core {
         self.rejoin = None;
         let conversations = match self.store.conversations() {
             Ok(conversations) => conversations,
-            Err(e) => return eprintln!("Failed to read the channels: {e}"),
+            Err(e) => return say(format!("Failed to read the channels: {e}")),
         };
         let Some(active) = &mut self.active else { return };
         let network = self.status.network.as_deref().unwrap_or_default();
         let mut names = String::new();
+        let mut refused = Vec::new();
         let missing = |c: &&Stored| c.wanted && c.network.eq_ignore_ascii_case(network) && !self.views.contains_key(&c.id);
         for channel in conversations.iter().filter(missing) {
             self.rejoin = Some(Instant::now() + self.rejoin_wait);
+            refused.push(channel.name.as_str());
             if let Some(key) = &channel.join_key {
                 self.join_keys.insert(channel.key.clone(), key.clone());
                 let _ = active.client.join_with_key(&channel.name, key);
@@ -636,6 +675,9 @@ impl Core {
         if !names.is_empty() {
             let _ = active.client.join(&names);
         }
+        if self.rejoin_wait > MIN_REJOIN && !refused.is_empty() {
+            say(format!("Still out of {}. Trying to join again", refused.join(", ")));
+        }
         self.rejoin_wait = (self.rejoin_wait * 2).min(MAX_REJOIN);
     }
 
@@ -648,11 +690,12 @@ impl Core {
             Ok(written) => {
                 self.pending.clear();
                 if self.log_retry.take().is_some() {
+                    say("Writing the log again");
                     self.update_status(|status| status.problem = None);
                 }
                 for id in written.opened {
                     if let Err(e) = self.broadcast_conversation(id) {
-                        eprintln!("Failed to read a conversation: {e}");
+                        say(format!("Failed to read a conversation: {e}"));
                     }
                 }
                 for (conversation, lines) in written.lines {
@@ -660,11 +703,17 @@ impl Core {
                 }
             }
             Err(e) => {
-                eprintln!("Failed to write the log: {e}");
+                if self.log_retry.is_none() {
+                    say(format!("Failed to write the log, and keeping it in memory: {e}"));
+                }
                 self.log_retry = Some(Instant::now() + Duration::from_secs(1));
                 self.update_status(|status| status.problem = Some(format!("Failed to write the log: {e}")));
             }
         }
+    }
+
+    fn name_of(&self, id: u64) -> rusqlite::Result<String> {
+        Ok(self.store.conversation(id)?.map(|conversation| conversation.name).unwrap_or_default())
     }
 
     /// Tells the clients what changed in the channels.
@@ -695,12 +744,14 @@ impl Core {
         for id in old.keys().filter(|id| !self.views.contains_key(id)).copied().collect::<Vec<_>>() {
             self.store.set_wanted(id, false, None)?;
             self.broadcast_conversation(id)?;
+            say(format!("Out of {}", self.name_of(id)?));
         }
         for id in self.views.keys().copied().collect::<Vec<_>>() {
             let before = old.get(&id);
             if before.is_none() {
                 let key = self.join_keys.remove(&keys[&id]);
                 self.store.set_wanted(id, true, key.as_deref())?;
+                say(format!("Joined {}", self.name_of(id)?));
             }
             let view = &self.views[&id];
             let members = difference(id, before.map_or(&BTreeMap::new(), |view| &view.members), &view.members);

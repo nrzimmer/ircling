@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use crust_proto::files;
 use crustd::config::{request_config, Config};
+use crustd::report::{self, say};
 use crustd::Daemon;
 
 fn main() -> ExitCode {
@@ -29,10 +30,14 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("Failed to save {}: {e}", config_path.display()))?;
     }
 
+    report::enable();
+    say(format!("crustd {}", env!("CARGO_PKG_VERSION")));
     let mut daemon = Daemon::start(config_path, &data)?;
-    println!("Listening on ws://{}/ws", daemon.address);
-    println!("Clients need the token in {}", files::token(&data).display());
+    say(format!("Listening on ws://{}/ws", daemon.address));
+    say(format!("Clients need the token in {}", files::token(&data).display()));
     let result = daemon.wait();
+    say("Stopping");
     daemon.stop();
+    say("Stopped");
     result
 }

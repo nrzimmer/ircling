@@ -266,6 +266,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
+ "chrono",
  "crust-irc",
  "crust-proto",
  "rusqlite",

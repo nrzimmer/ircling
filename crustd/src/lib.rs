@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use std::{fs, thread};
@@ -19,6 +19,7 @@ use crate::store::Store;
 
 pub mod config;
 mod core;
+pub mod report;
 mod server;
 mod store;
 
@@ -70,9 +71,10 @@ impl Daemon {
             allowed_origins,
             core: sender.clone(),
             sessions: AtomicU64::new(1),
+            connected: AtomicUsize::new(0),
         };
         let router = server::router(Arc::new(shared));
-        runtime.spawn(async move { axum::serve(listener, router).await });
+        runtime.spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
 
         Ok(Self {
             address,

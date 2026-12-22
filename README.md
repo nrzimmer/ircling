@@ -16,6 +16,10 @@ cargo install --path crust-tui
 crustd # the first time, in a terminal: asks for your nicks and creates ~/.config/crust
 ```
 
+The daemon tells in its output when it connects, loses the connection and tries again, enters and leaves channels, and
+when clients connect, leave or are lost. Messages and tokens are never in it. With systemd, see it with
+`journalctl --user -u crustd -f`.
+
 To leave the daemon always running, stop it and use the systemd service:
 
 ```sh

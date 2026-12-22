@@ -413,6 +413,78 @@ fn follows_the_configuration_without_clients() {
     daemon.stop();
 }
 
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn tells_what_happens() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    fs::create_dir(home.0.join("etc")).unwrap();
+    fs::rename(home.0.join("config"), home.0.join("etc/crust")).unwrap();
+    let mut process = Process::new(env!("CARGO_BIN_EXE_crustd"))
+        .env("XDG_CONFIG_HOME", home.0.join("etc"))
+        .env("XDG_DATA_HOME", &home.0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = BufReader::new(process.stdout.take().unwrap());
+    // Ends with the test, even if it fails
+    let process = Running(process);
+    let (sender, lines) = std::sync::mpsc::channel();
+    thread::spawn(move || output.lines().map_while(Result::ok).try_for_each(|line| sender.send(line)));
+    let mut all = String::new();
+    // Waits for a line with this text, and returns what comes after it
+    let mut until = |text: &str| loop {
+        let line = lines.recv_timeout(TIMEOUT).unwrap_or_else(|_| panic!("no {text:?} in:\n{all}"));
+        all += &format!("{line}\n");
+        if let Some((_, rest)) = line.split_once(text) {
+            break rest.trim().to_string();
+        }
+    };
+    let url = until("Listening on ");
+    let mut irc = Irc::accept(&listener);
+    irc.welcome();
+    until("Online on Net as me");
+    irc.send(":me!u@h JOIN #chan\n:op!u@h PRIVMSG #chan :a secret\n");
+    until("Joined #chan");
+    irc.send(":op!u@h KICK #chan me :out\n");
+    let token = fs::read_to_string(home.0.join("crust/token")).unwrap().trim().to_string();
+    until("Out of #chan");
+
+    let hello = |token: &str| serde_json::json!({"id": 1, "request": {"type": "hello", "version": VERSION, "token": token}}).to_string();
+    let open = |token: &str| {
+        let (mut socket, _) = tungstenite::connect(&url).unwrap();
+        socket.send(Frame::text(hello(token))).unwrap();
+        socket.read().unwrap();
+        socket
+    };
+    open("wrong");
+    until("Refused a client from 127.0.0.1:");
+    let mut first = open(&token);
+    until("Client 1 connected from 127.0.0.1:");
+    let second = open(&token);
+    until("Client 2 connected from 127.0.0.1:");
+    first.close(None).unwrap();
+    until("Client 1 disconnected, after 0 s. 1 connected");
+    drop(second);
+    until("Client 2 was lost (");
+    drop(irc);
+    until("Lost the connection to Net after ");
+    until("Trying again in 5 s");
+    Process::new("kill").arg(process.0.id().to_string()).status().unwrap();
+    until("Stopped");
+    assert!(!all.contains("secret") && !all.contains(&token), "{all}");
+    println!("{all}");
+}
+
 #[test]
 fn insists_on_channels_that_refuse() {
     let (listener, port) = listener();
