@@ -18,7 +18,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use crossterm::style::{Color, Print, Stylize};
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use crossterm::{event, QueueableCommand};
-use crust_proto::raw::strip_formatting;
+use crust_proto::raw::{show_name, strip_formatting};
 use crust_proto::{Connection, Conversation, Kind};
 use std::io;
 use std::io::Write;
@@ -658,11 +658,12 @@ impl Window {
             "" => chat.info.name.clone(),
             topic => format!("{}: {topic}", chat.info.name),
         });
-        self.topic.set(strip_formatting(&topic.unwrap_or_default()));
+        self.topic.set(links::show_urls(&strip_formatting(&topic.unwrap_or_default())));
 
         self.status.set(self.describe_status());
         let choices = self.completion.as_ref().filter(|completion| completion.has_choices());
-        self.status.set_choices(choices.map(|completion| (completion.names.clone(), completion.chosen)));
+        self.status
+            .set_choices(choices.map(|completion| (completion.names.iter().map(|name| show_name(name)).collect(), completion.chosen)));
         self.prompt
             .set(self.model.status.nick.as_ref().map(|nick| format!("[{nick}]")).unwrap_or_default());
     }
@@ -687,13 +688,14 @@ impl Window {
         if let Some(account) = &status.account {
             text += &format!(" ({account})");
         }
+        text += &problem(&status.warning);
         text += &problem(&status.problem);
         if let Some(at) = status.retry_at {
             text += &format!(" - trying again at {}", local_time(at).format("%H:%M:%S"));
         }
         if let Some(chat) = self.model.current() {
             if !chat.info.modes.is_empty() {
-                text += &format!(" | {} {}", chat.info.name, chat.info.modes);
+                text += &format!(" | {} {}", show_name(&chat.info.name), chat.info.modes);
             }
             if chat.is_loading() || self.goal.is_some() {
                 text += " | loading...";

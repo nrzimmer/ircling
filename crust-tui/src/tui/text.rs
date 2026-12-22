@@ -1,12 +1,13 @@
 //! Text measured in columns of the terminal.
 
+use crust_proto::raw::reorders;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Cuts or fills the text to take exactly `width` columns.
 pub fn fit(text: &str, width: usize) -> String {
     let mut result = String::with_capacity(width);
     let mut used = 0;
-    for ch in text.chars().filter(|ch| !ch.is_control()) {
+    for ch in text.chars().filter(|ch| !ch.is_control() && !reorders(*ch)) {
         let columns = ch.width().unwrap_or(0);
         if used + columns > width {
             break;

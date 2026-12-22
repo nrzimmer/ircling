@@ -180,6 +180,8 @@ pub fn has_password(model: &Model, prompt: &str) -> bool {
     match find_command(name).map(|command| command.names[0]) {
         Some("query") => argument.split_once(' ').is_some_and(|(nick, text)| to(nick, text.trim())),
         Some("raw") => has(argument),
+        // The key of the channel
+        Some("join") => argument.contains(char::is_whitespace),
         Some(_) => false,
         // Unknown here, but may be one of another client, such as /ns
         None => has(&format!("{} {argument}", name.to_uppercase())),
@@ -409,6 +411,9 @@ mod tests {
             ("/ns identify secret", true),
             ("/msg friend identify me", false),
             ("/join #c", false),
+            ("/join #c secret", true),
+            ("/j #c secret", true),
+            ("/mode #c +k secret", true),
             ("identify me", false),
         ] {
             assert_eq!(has_password(&model, text), expected, "{text}");

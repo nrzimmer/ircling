@@ -36,7 +36,7 @@ impl Setup {
             "max_lines": max_lines,
         });
         fs::write(folder.join("config"), config.to_string()).unwrap();
-        let daemon = Daemon::start(folder.join("config"), &folder).unwrap();
+        let daemon = Daemon::start(folder.join("config"), &folder, None).unwrap();
 
         let mut tui = Tui::new(&folder, &daemon, 50);
         let irc = BufReader::new(listener.accept().unwrap().0);
@@ -396,7 +396,7 @@ fn comes_back_after_losing_the_daemon() {
     fs::write(&path, config).unwrap();
     thread::sleep(Duration::from_millis(100));
     daemon.stop();
-    setup.daemon = Some(Daemon::start(path, &setup.folder).unwrap());
+    setup.daemon = Some(Daemon::start(path, &setup.folder, None).unwrap());
     tui.until(|model| {
         model.connected
             && model.pending.is_empty()

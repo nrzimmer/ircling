@@ -449,6 +449,18 @@ fn goes_on_when_sasl_fails() {
     server.send(":srv 001 me :Welcome\n");
     server.expect(&mut client, "JOIN #chan");
 
+    // Again, already registered
+    client.log_in().unwrap();
+    server.expect(&mut client, "CAP LS 302");
+    server.send(":srv CAP me LS :sasl\n");
+    server.expect(&mut client, "CAP REQ :sasl");
+    server.send(":srv CAP me ACK :sasl\n");
+    server.expect(&mut client, "AUTHENTICATE PLAIN");
+    server.send("AUTHENTICATE +\n");
+    server.expect(&mut client, "AUTHENTICATE AGZpc2hraW5nAFpaWlpaWlpaWlo=");
+    server.send(":srv 903 me :SASL authentication successful\n");
+    poll_until(&mut client, |_, events| events.contains(&Event::Authenticated { account: "fishking".into() }));
+
     let (mut client, mut server) = connect_sasl();
     server.send(":srv CAP * LS :sasl=EXTERNAL\n");
     server.expect(&mut client, "CAP END");

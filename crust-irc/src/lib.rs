@@ -107,7 +107,7 @@ pub struct Traffic {
     /// Milliseconds since 1970, in UTC
     pub at: i64,
     pub direction: Direction,
-    /// Without the line terminator, and with `***` in place of passwords we sent
+    /// Without the line terminator, and with `***` in place of passwords we sent and keys of channels
     pub bytes: Vec<u8>,
     /// False if the connection ended in the middle of the line
     pub complete: bool,
@@ -415,6 +415,28 @@ impl Client {
         Ok(())
     }
 
+    /// Tries the automatic login again, after it failed. The result is an event, as in the first time.
+    pub fn log_in(&mut self) -> Result {
+        if !self.registered {
+            return Err(ClientError::NotConnected);
+        }
+        if self.login.is_some() {
+            return Ok(());
+        }
+        match self.auth.as_ref().map(|auth| auth.method) {
+            Some(AuthMethod::Sasl) if self.is_tls() => {
+                self.send_now("CAP LS 302");
+                self.login = Some((Login::SaslOffer(String::new()), Instant::now()));
+                Ok(())
+            }
+            Some(AuthMethod::Q) => {
+                self.ask_q();
+                Ok(())
+            }
+            _ => Err(ClientError::InvalidParameter("auth".to_string())),
+        }
+    }
+
     pub fn is_connected(&self) -> bool {
         matches!(self.connection, Connection::Open(_))
     }
@@ -487,7 +509,7 @@ impl Client {
         let traffic = Traffic {
             at,
             direction: Direction::In,
-            bytes: line.bytes,
+            bytes: crust_proto::passwords::hide_received(text).map_or(line.bytes, String::into_bytes),
             complete: line.complete,
             sender: None,
             affected,
@@ -954,8 +976,7 @@ impl Client {
                     self.finish_login(Err("The server doesn't support SASL".to_string()));
                 }
                 if self.auth.as_ref().is_some_and(|auth| auth.method == AuthMethod::Q) {
-                    self.send_now(&format!("PRIVMSG {} :CHALLENGE", auth::Q_ADDRESS));
-                    self.login = Some((Login::QChallenge, Instant::now()));
+                    self.ask_q();
                 }
             }
             // 005 was RPL_BOUNCE in RFC 2812, but servers use it for ISUPPORT
@@ -996,6 +1017,11 @@ impl Client {
         // The last parameter is free text. NAMES has the channel in the third one.
         let middle = params.split_last().map_or(&[][..], |(_, middle)| middle);
         middle.iter().skip(1).take(2).find_map(|param| self.joined(param).pop()).into_iter().collect()
+    }
+
+    fn ask_q(&mut self) {
+        self.send_now(&format!("PRIVMSG {} :CHALLENGE", auth::Q_ADDRESS));
+        self.login = Some((Login::QChallenge, Instant::now()));
     }
 
     fn login_is(&self, step: &Login) -> bool {

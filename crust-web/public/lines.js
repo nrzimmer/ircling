@@ -1,6 +1,6 @@
 // The log of the current conversation: makes the elements of its lines and keeps the position when it changes.
 
-import { colorOf, describe, findLinks, mentions, parseFormatting } from "./text.js";
+import { colorOf, describe, findLinks, mentions, parseFormatting, showCodes, showName, stripFormatting } from "./text.js";
 
 const NICK_COLORS = 10;
 /** Closer to the end than this, follows the new lines */
@@ -107,7 +107,7 @@ export class Lines {
     const addNotes = (until) => {
       while (notes.length && notes[0].after <= until) {
         const item = element("li", "note");
-        item.append(element("span", "text", notes.shift().text));
+        item.append(element("span", "text", stripFormatting(notes.shift().text)));
         made.append(item);
       }
     };
@@ -135,7 +135,7 @@ export class Lines {
   }
 
   #makeLine(line, kind, raw, nick) {
-    const shown = raw ? { type: "raw", text: `${line.direction === "in" ? "<<<" : ">>>"} ${line.text}` } : describe(line, kind);
+    const shown = raw ? { type: "raw", text: `${line.direction === "in" ? "<<<" : ">>>"} ${showCodes(line.text)}` } : describe(line, kind);
     if (!shown) return null;
     const item = element("li", shown.type);
     const date = new Date(line.at);
@@ -144,9 +144,9 @@ export class Lines {
     time.title = date.toLocaleString();
     item.append(time);
     if (shown.nick !== undefined) {
-      const who = element("span", `who n${colorOf(shown.nick, NICK_COLORS)}`, shown.type === "action" ? `* ${shown.nick}` : shown.nick);
+      const who = element("span", `who n${colorOf(shown.nick, NICK_COLORS)}`, shown.type === "action" ? `* ${showName(shown.nick)}` : showName(shown.nick));
       who.dataset.nick = shown.nick;
-      who.title = shown.nick;
+      who.title = showName(shown.nick);
       item.append(who);
       if (!shown.own && shown.type !== "notice" && mentions(shown.text, nick)) item.classList.add("mention");
     }

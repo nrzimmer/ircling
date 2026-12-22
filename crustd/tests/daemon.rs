@@ -36,7 +36,7 @@ impl Home {
     }
 
     fn start(&self) -> Daemon {
-        Daemon::start(self.0.join("config"), &self.0).unwrap()
+        Daemon::start(self.0.join("config"), &self.0, None).unwrap()
     }
 }
 
@@ -604,6 +604,159 @@ fn only_talks_to_who_has_the_token() {
 }
 
 /// The protocol must work in a browser, so a client in JavaScript reads the log and checks it.
+#[test]
+fn limits_who_did_not_say_hello() {
+    let (_listener, port) = listener();
+    let home = Home::new(port, 100);
+    let daemon = home.start();
+
+    // The size of a frame is refused by its header, without waiting for the rest
+    let mut stranger = Client::open(&daemon);
+    let MaybeTlsStream::Plain(stream) = stranger.socket.get_mut() else { panic!() };
+    let mut header = vec![0x81, 0xff];
+    header.extend((1u64 << 20).to_be_bytes());
+    header.extend([0; 4]);
+    stream.write_all(&header).unwrap();
+    let start = Instant::now();
+    assert!(!matches!(stranger.socket.read(), Ok(Frame::Text(_))));
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    let (mut friend, _) = Client::connect(&daemon);
+    let url = format!("ws://{}/ws", daemon.address);
+    let mut strangers = Vec::new();
+    let refusal = loop {
+        match tungstenite::connect(&url) {
+            Ok((socket, _)) => strangers.push(socket),
+            Err(e) => break e,
+        }
+        assert!(strangers.len() <= 32);
+    };
+    assert!(matches!(refusal, tungstenite::Error::Http(response) if response.status() == 503));
+    // Who already said it is not affected, and there is room again when the others leave
+    assert_eq!(friend.request(Command::MarkRead { conversation: 999, seq: 1 }).err(), Some(ErrorCode::NotFound));
+    drop(strangers);
+    let start = Instant::now();
+    while tungstenite::connect(&url).is_err() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(20));
+    }
+    daemon.stop();
+}
+
+#[test]
+fn stays_out_of_the_channels_without_the_login() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 1000);
+    let path = home.0.join("config");
+    let mut config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    config["servers"][0]["auth"] = serde_json::json!({"method": "q", "account": "me", "password": "secret"});
+    config["servers"][0]["auth_required"] = true.into();
+    config["servers"][0]["channels"] = serde_json::json!(["#chan"]);
+    fs::write(&path, config.to_string()).unwrap();
+    let daemon = home.start();
+    let (mut client, _) = Client::connect(&daemon);
+    let mut irc = Irc::accept(&listener);
+    irc.welcome();
+    irc.expect("PRIVMSG Q@CServe.quakenet.org :CHALLENGE");
+    irc.send(":Q!TheQBot@CServe.quakenet.org NOTICE me :Not now.\n");
+    let problem = client.wait(|event| match event {
+        Event::Status { status } => status.problem.clone(),
+        _ => None,
+    });
+    assert_eq!(problem, "Login failed: Not now.. Staying out of the channels, and trying again in 5 s");
+    let join = Command::Join {
+        channel: "chan".into(),
+        key: None,
+    };
+    assert_eq!(client.request(join), Err(ErrorCode::Invalid));
+    assert_eq!(client.request(Command::Raw { line: "join #chan".into() }), Err(ErrorCode::Invalid));
+
+    // Nothing else arrives before the next attempt
+    irc.expect("PRIVMSG Q@CServe.quakenet.org :CHALLENGE");
+    irc.send(":Q!TheQBot@CServe.quakenet.org NOTICE me :CHALLENGE 123 HMAC-SHA-256\n");
+    let mut answer = String::new();
+    irc.0.read_line(&mut answer).unwrap();
+    assert!(answer.contains(":CHALLENGEAUTH me "), "{answer}");
+    irc.send(":Q!TheQBot@CServe.quakenet.org NOTICE me :You are now logged in as me.\n");
+    irc.expect("MODE me +x");
+    irc.accept_join("#chan");
+    client.wait_conversation(|c| c.name == "#chan" && c.joined);
+    daemon.stop();
+}
+
+#[test]
+fn warns_when_the_log_can_not_be_written() {
+    let (listener, port) = listener();
+    let home = Home::new(port, 5000);
+    let (daemon, mut irc, mut client, chan) = joined(&home, &listener);
+    let warning = |status: &crust_proto::Status, text: &str| status.warning.clone().filter(|warning| warning.contains(text));
+    let wait = |client: &mut Client, text: &str| {
+        client.wait(|event| match event {
+            Event::Status { status } => warning(status, text),
+            _ => None,
+        })
+    };
+
+    // Another program holds the database, as if the disk was full
+    let other = rusqlite::Connection::open(home.0.join("log.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    irc.send(":op!u@h PRIVMSG #chan :first\n");
+    wait(&mut client, "After 1000 lines, the new ones will be lost");
+    let many: String = (0..3000).map(|i| format!(":op!u@h PRIVMSG #chan :line {i}\n")).collect();
+    irc.send(&many);
+    wait(&mut client, "New messages are being lost");
+    let (_, hello) = Client::connect(&daemon);
+    assert!(warning(&hello.status, "being lost").is_some());
+    other.execute_batch("ROLLBACK").unwrap();
+
+    let told = wait(&mut client, "lines were lost until");
+    let lost: usize = told.split(' ').next().unwrap().parse().unwrap();
+    client.wait_text("PRIVMSG #chan :first");
+    irc.send(":op!u@h PRIVMSG #chan :the end\n");
+    client.wait_text("the end");
+    let lines = client.log(chan, Range::Since(0), None).lines;
+    let kept = lines.iter().filter(|line| line.text.contains(":line ")).count();
+    // It is at least the limit, and one more poll may fit
+    assert!((900..2500).contains(&kept), "{kept}");
+    assert_eq!(kept + lost, 3000);
+    daemon.stop();
+}
+
+#[test]
+fn warns_when_the_disk_is_getting_full() {
+    let home = Home::new(1, 100);
+    let path = home.0.join("config");
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .replacen('{', &format!("{{\"disk_warning\": {},", u64::MAX >> 1), 1);
+    fs::write(&path, config).unwrap();
+    let daemon = home.start();
+    let start = Instant::now();
+    let warning = loop {
+        let (_, hello) = Client::connect(&daemon);
+        if let Some(warning) = hello.status.warning {
+            break warning;
+        }
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(warning.contains("free in the disk of the log"), "{warning}");
+    daemon.stop();
+}
+
+#[test]
+fn only_listens_to_this_computer() {
+    let home = Home::new(1, 100);
+    let path = home.0.join("config");
+    let config = fs::read_to_string(&path).unwrap().replace("127.0.0.1:0", "0.0.0.0:0");
+    fs::write(&path, config).unwrap();
+    let error = Daemon::start(path.clone(), &home.0, None).err().unwrap();
+    assert!(error.contains("Refusing to listen on 0.0.0.0:0"), "{error}");
+    let daemon = Daemon::start(path, &home.0, Some(([0, 0, 0, 0], 0).into())).unwrap();
+    assert!(daemon.address.ip().is_unspecified());
+    daemon.stop();
+}
+
 #[test]
 fn works_from_javascript() {
     if Process::new("node").arg("--version").output().is_err() {

@@ -8,6 +8,7 @@ use std::thread;
 
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::QueueableCommand;
+use crust_proto::raw::is_invisible;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::text::fit;
@@ -69,6 +70,23 @@ pub fn find_urls(text: &str) -> Vec<Range<usize>> {
         }
     }
     found
+}
+
+/// Encodes what can't be seen in the addresses of a text. They still lead to the same place.
+pub fn show_urls(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut end = 0;
+    for part in find_urls(text) {
+        result += &text[end..part.start];
+        for ch in text[part.clone()].chars() {
+            match is_invisible(ch) {
+                true => result += &encode(ch.encode_utf8(&mut [0; 4])),
+                false => result.push(ch),
+            }
+        }
+        end = part.end;
+    }
+    result + &text[end..]
 }
 
 /// Finds where a part of a text went, after it was wrapped: the rows and their columns.

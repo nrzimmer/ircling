@@ -28,6 +28,9 @@ The answer to `hello` has the whole state: `status`, `networks`, `conversations`
 events tell every change, without gaps: what is not in the greeting comes as an event. A client that is too slow
 is disconnected, and catches up when it comes back.
 
+In `status`, `problem` tells what is wrong with the network. `warning`, only there when needed, tells that the disk of
+the log is getting full or that lines were lost, and should always be visible.
+
 ## Conversations and lines
 
 Every line sent or received belongs to one or more conversations: a channel, a private conversation, or the

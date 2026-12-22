@@ -5,6 +5,7 @@ use unicode_width::UnicodeWidthStr;
 use crossterm::cursor::MoveTo;
 use crossterm::style::Color;
 use crossterm::QueueableCommand;
+use crust_proto::raw::show_name;
 
 use crate::tui::constants::MIN_BUFFER_LIST_WIDTH;
 use crate::tui::links;
@@ -77,7 +78,7 @@ impl BufferList {
         let mark = if item.current { '›' } else { ' ' };
         let unread = if item.unread > 0 { format!(" {}", item.unread) } else { String::new() };
         let room = (self.size.width as usize).saturating_sub(unread.len());
-        format!("{}{unread}", fit(&format!("{number}{mark}{}", item.name), room))
+        format!("{}{unread}", fit(&format!("{number}{mark}{}", show_name(&item.name)), room))
     }
 }
 
@@ -92,7 +93,7 @@ impl Draw for BufferList {
                     None => (Color::Reset, String::new()),
                 };
                 out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
-                let name = 2..2 + self.list.get(i_list).map_or(0, |item| item.name.width());
+                let name = 2..2 + self.list.get(i_list).map_or(0, |item| show_name(&item.name).width());
                 let hovered = Some(&name).filter(|_| self.hovered == Some(i_list));
                 links::draw(out, &text, self.size.width as usize, color, &[], hovered)?;
             }

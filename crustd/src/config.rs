@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::{fs, io};
 
-use crust_irc::Auth;
+use crust_irc::{Auth, AuthMethod};
 use crust_proto::{files, Network, DEFAULT_PORT};
 use serde::{Deserialize, Serialize};
 
@@ -41,12 +41,26 @@ pub struct Server {
     /// Account to log in to when connecting
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
+    /// Stay out of the channels until logged in, since the login may be what hides our address
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auth_required: bool,
     /// Channels to join in every connection, besides the ones we were in. May have a key after a space.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<String>,
 }
 
 impl Server {
+    /// Whether the login that is required can be done at all.
+    pub fn check_auth(&self) -> Result<(), String> {
+        let reason = match &self.auth {
+            _ if !self.auth_required => return Ok(()),
+            None => "a login in \"auth\"",
+            Some(auth) if auth.method == AuthMethod::Sasl && !self.tls => "TLS, to use SASL",
+            Some(_) => return Ok(()),
+        };
+        Err(format!("{} has auth_required, which needs {reason}", self.name))
+    }
+
     pub fn public(&self) -> Network {
         Network {
             name: self.name.clone(),
@@ -72,6 +86,9 @@ pub struct Config {
     /// Sites whose pages may connect, such as `https://irc.example.org`
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// Warns the clients when the disk of the log has less than this, in MiB
+    #[serde(default = "default_disk_warning")]
+    pub disk_warning: u64,
 }
 
 fn default_listen() -> SocketAddr {
@@ -80,6 +97,10 @@ fn default_listen() -> SocketAddr {
 
 fn default_max_lines() -> u64 {
     1000
+}
+
+fn default_disk_warning() -> u64 {
+    1024
 }
 
 impl Config {
@@ -91,6 +112,7 @@ impl Config {
             listen: default_listen(),
             max_lines: default_max_lines(),
             allowed_origins: Vec::new(),
+            disk_warning: default_disk_warning(),
         })
     }
 
@@ -134,15 +156,16 @@ impl Config {
         let old = self.servers.iter().position(|server| server.name.eq_ignore_ascii_case(&network.name));
         let old_server = old.map(|i| self.servers.remove(i));
         let channels = old_server.as_ref().map(|old| old.channels.clone()).unwrap_or_default();
-        let auth = old_server
+        let (auth, auth_required) = old_server
             .filter(|old| old.address.eq_ignore_ascii_case(&network.address))
-            .and_then(|old| old.auth);
+            .map_or((None, false), |old| (old.auth, old.auth_required));
         let server = Server {
             name: network.name,
             address: network.address,
             port: network.port,
             tls: network.tls,
             auth,
+            auth_required,
             channels,
         };
         self.servers.insert(old.unwrap_or(self.servers.len()), server);
@@ -240,7 +263,6 @@ pub fn request_config() -> Option<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crust_irc::AuthMethod;
 
     #[test]
     fn reads_old_and_new_files() {
@@ -259,8 +281,15 @@ mod tests {
         network.tls = true;
         config.set_network(network.clone());
         assert!(config.servers[0].tls && config.servers[0].auth.is_some());
+        config.servers[0].auth_required = true;
+        config.set_network(network.clone());
+        assert!(config.servers[0].auth_required && config.servers[0].check_auth().is_ok());
+        config.servers[0].auth.as_mut().unwrap().method = AuthMethod::Sasl;
+        config.servers[0].tls = false;
+        assert!(config.servers[0].check_auth().is_err());
         network.address = "elsewhere".into();
         config.set_network(network);
         assert_eq!((config.servers.len(), &config.servers[0].auth), (2, &None));
+        assert!(!config.servers[0].auth_required);
     }
 }

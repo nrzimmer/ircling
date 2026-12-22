@@ -13,6 +13,7 @@ use axum::routing::get;
 use axum::Router;
 use crust_proto::{lasted, Command, ErrorCode, Message, Request, VERSION};
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, timeout, Instant};
 
 use crate::core::Input;
@@ -20,6 +21,8 @@ use crate::report::say;
 
 /// The largest request. IRC lines are small, but a pasted text becomes many of them.
 const MAX_REQUEST: usize = 64 * 1024;
+/// Connections that did not say who they are yet. Anyone can open them, so they can't be many.
+pub const MAX_STRANGERS: usize = 32;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Without an answer to the pings for this long, the client is gone.
@@ -34,6 +37,8 @@ pub struct Shared {
     pub sessions: AtomicU64,
     /// Clients connected now
     pub connected: AtomicUsize,
+    /// Room for the connections that did not say hello yet
+    pub strangers: Arc<Semaphore>,
 }
 
 pub fn router(shared: Arc<Shared>) -> Router {
@@ -54,11 +59,20 @@ async fn upgrade(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectIn
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    upgrade.max_message_size(MAX_REQUEST).on_upgrade(move |socket| serve(socket, shared, address))
+    let Ok(place) = shared.strangers.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // The frame too: its size is reserved as soon as its header arrives, and the default is 16 MiB
+    upgrade
+        .max_message_size(MAX_REQUEST)
+        .max_frame_size(MAX_REQUEST)
+        .on_upgrade(move |socket| serve(socket, shared, address, place))
 }
 
-async fn serve(mut socket: WebSocket, shared: Arc<Shared>, address: String) {
-    let id = match greet(&mut socket, &shared.token).await {
+async fn serve(mut socket: WebSocket, shared: Arc<Shared>, address: String, place: OwnedSemaphorePermit) {
+    let greeting = greet(&mut socket, &shared.token).await;
+    drop(place);
+    let id = match greeting {
         Ok(id) => id,
         Err(Some(refusal)) => {
             if let Message::Error { message, .. } = &refusal {

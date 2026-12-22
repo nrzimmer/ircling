@@ -10,13 +10,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crust_irc::{Client, ClientError, Event as IrcEvent, ServerFeatures, UserInfo};
+use crust_irc::{AuthMethod, Client, ClientError, Event as IrcEvent, ServerFeatures, Traffic, UserInfo};
+use crust_proto::raw::RawMessage;
 use crust_proto::{
     lasted, Command, Connection, Conversation, ErrorCode, Event, Hello, Kind, Log, Member, Members, Message, Network, Range, Response, Status, BLOCK, VERSION,
 };
 use tokio::sync::mpsc::Sender;
 
 use crate::config::Config;
+use crate::disk::Disk;
 use crate::report::say;
 use crate::store::{Record, Store, Stored};
 
@@ -34,6 +36,14 @@ const STABLE: Duration = Duration::from_secs(60);
 const QUIT_WAIT: Duration = Duration::from_secs(2);
 /// The most lines in the intervals of a checksum request.
 const MAX_CHECKSUM_LINES: u64 = 256 * BLOCK;
+/// Between attempts of a login that is required. It doubles each time.
+const MIN_LOGIN_RETRY: Duration = Duration::from_secs(5);
+const MAX_LOGIN_RETRY: Duration = Duration::from_secs(600);
+/// What waits in memory when the log can't be written, enough for a short problem. The rest is lost.
+const MAX_PENDING_LINES: usize = 1000;
+const MAX_PENDING_BYTES: usize = 1024 * 1024;
+/// How long to tell that lines were lost, for who was not looking.
+const TELL_LOSS: Duration = Duration::from_secs(24 * 3600);
 /// Channels in the same JOIN, which must fit in a line.
 const MAX_JOIN: usize = 400;
 
@@ -61,6 +71,10 @@ struct Active {
     client: Client,
     /// When the server accepted us
     online_since: Option<Instant>,
+    /// Without a login we stay out of the channels
+    auth_required: Option<AuthMethod>,
+    login_retry: Option<Instant>,
+    login_wait: Duration,
 }
 
 /// What the clients know about a channel we are in.
@@ -86,9 +100,18 @@ pub struct Core {
     rejoin_wait: Duration,
     /// We are leaving because we want to
     leaving: bool,
-    /// Traffic not yet in the log. Normally empty, it only accumulates if writing fails.
+    /// Traffic not yet in the log. Normally empty, it only accumulates if writing fails, and up to a limit.
     pending: Vec<Record>,
+    pending_lines: usize,
+    pending_bytes: usize,
     log_retry: Option<Instant>,
+    /// Lines that were lost since writing the log failed
+    lost: u64,
+    disk: Disk,
+    /// The warnings of the clients: of the disk, of the log that can't be written and of what was already lost
+    disk_warning: Option<String>,
+    log_warning: Option<String>,
+    loss: Option<(String, Instant)>,
     /// Joined channels by conversation
     views: HashMap<u64, View>,
     /// Keys of the channels being joined, by folded name
@@ -96,7 +119,7 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(config_path: PathBuf, max_lines: u64, store: Store) -> rusqlite::Result<Self> {
+    pub fn new(config_path: PathBuf, max_lines: u64, store: Store, disk: Disk) -> rusqlite::Result<Self> {
         // Goes back to where it was, or to the first network if no client ever chose. Empty is to stay disconnected.
         let network = match store.meta("network")? {
             Some(network) => Some(network).filter(|network| !network.is_empty()),
@@ -119,7 +142,14 @@ impl Core {
             rejoin_wait: MIN_REJOIN,
             leaving: false,
             pending: Vec::new(),
+            pending_lines: 0,
+            pending_bytes: 0,
             log_retry: None,
+            lost: 0,
+            disk,
+            disk_warning: None,
+            log_warning: None,
+            loss: None,
             views: HashMap::new(),
             join_keys: HashMap::new(),
         })
@@ -156,6 +186,16 @@ impl Core {
         }
         if self.rejoin.is_some_and(|at| at <= Instant::now()) {
             self.rejoin();
+        }
+        self.log_in_again();
+        if let Some(warning) = self.disk.check() {
+            say(warning.as_deref().unwrap_or("The disk of the log has room again"));
+            self.disk_warning = warning;
+            self.update_status(|_| {});
+        }
+        if self.loss.as_ref().is_some_and(|(_, since)| since.elapsed() > TELL_LOSS) {
+            self.loss = None;
+            self.update_status(|_| {});
         }
         if let Some(active) = &mut self.active {
             let events = active.client.poll();
@@ -272,6 +312,9 @@ impl Core {
     fn update_status(&mut self, change: impl FnOnce(&mut Status)) {
         let mut status = self.status.clone();
         change(&mut status);
+        let warnings = [self.log_warning.as_ref(), self.disk_warning.as_ref(), self.loss.as_ref().map(|(text, _)| text)];
+        let warnings: Vec<&str> = warnings.into_iter().flatten().map(String::as_str).collect();
+        status.warning = Some(warnings.join(". ")).filter(|text| !text.is_empty());
         if status != self.status {
             self.status = status.clone();
             self.broadcast(Event::Status { status });
@@ -292,6 +335,7 @@ impl Core {
             }
             Command::SetNetwork { network } => self.set_network(network)?,
             Command::Join { channel, key } => {
+                self.check_login()?;
                 let client = self.client()?;
                 match &key {
                     Some(key) => client.join_with_key(&channel, key),
@@ -351,6 +395,10 @@ impl Core {
                 let conversation = self.online(conversation)?;
                 self.client()?.set_topic(&conversation.name, &topic).map_err(client_error)?;
             }
+            Command::Raw { line } if RawMessage::parse(&line).is_some_and(|message| message.command == "JOIN") => {
+                self.check_login()?;
+                self.client()?.send_raw(&line).map_err(client_error)?;
+            }
             Command::Raw { line } => self.client()?.send_raw(&line).map_err(client_error)?,
             Command::Log { conversation, range, limit } => {
                 let conversation = self.conversation(conversation)?;
@@ -386,6 +434,29 @@ impl Core {
             }
         }
         Ok(Response::Ok)
+    }
+
+    /// Whether we are out of the channels because of a login that is required.
+    fn needs_login(&self) -> bool {
+        self.status.account.is_none() && self.active.as_ref().is_some_and(|active| active.auth_required.is_some())
+    }
+
+    fn check_login(&self) -> Result<(), Failure> {
+        if self.needs_login() {
+            let message = "Not logged in yet, and this network has auth_required, so staying out of the channels";
+            return Err((ErrorCode::Invalid, message.to_string()));
+        }
+        Ok(())
+    }
+
+    fn log_in_again(&mut self) {
+        let is_online = self.status.connection == Connection::Online;
+        let Some(active) = self.active.as_mut().filter(|_| is_online) else { return };
+        if active.login_retry.is_some_and(|at| at <= Instant::now()) {
+            active.login_retry = None;
+            say("Trying to log in again");
+            let _ = active.client.log_in();
+        }
     }
 
     fn client(&mut self) -> Result<&mut Client, Failure> {
@@ -482,6 +553,8 @@ impl Core {
             .server(&name)
             .ok_or_else(|| (ErrorCode::NotFound, format!("No network {name:?} in the configuration")))?;
 
+        server.check_auth().map_err(|e| (ErrorCode::Invalid, e))?;
+
         let user = &config.user;
         let info = UserInfo::new(user.nicknames[0].clone(), user.username.clone(), user.realname.clone()).map_err(client_error)?;
         let mut client = Client::new(info, user.nicknames[1..].to_vec());
@@ -498,7 +571,13 @@ impl Core {
         let tls = if server.tls { " with TLS" } else { "" };
         say(format!("Connecting to {name} ({}:{}{tls})", server.address, server.port));
         self.retry = None;
-        self.active = Some(Active { client, online_since: None });
+        self.active = Some(Active {
+            client,
+            online_since: None,
+            auth_required: server.auth.as_ref().filter(|_| server.auth_required).map(|auth| auth.method),
+            login_retry: None,
+            login_wait: MIN_LOGIN_RETRY,
+        });
         self.update_status(|status| {
             status.connection = Connection::Connecting;
             status.retry_at = None;
@@ -541,17 +620,21 @@ impl Core {
         let mut ended = None;
         for event in events {
             match event {
-                IrcEvent::Traffic(traffic) => self.pending.push(Record::Line(traffic)),
+                IrcEvent::Traffic(traffic) => self.keep(traffic),
                 IrcEvent::Connected { host, port, tls } => self.pending.push(Record::Connected { host, port, tls, at: now() }),
                 IrcEvent::Registered { nick } => {
                     say(format!("Online on {} as {nick}", self.status.network.as_deref().unwrap_or_default()));
                     if let Some(active) = &mut self.active {
                         active.online_since = Some(Instant::now());
                     }
+                    let needs_login = self.needs_login();
                     self.update_status(|status| {
                         status.connection = Connection::Online;
                         status.nick = Some(nick);
-                        status.problem = None;
+                        // Unless it is about the login, which with SASL comes before
+                        if !needs_login {
+                            status.problem = None;
+                        }
                     });
                     if let Err(e) = self.want_configured_channels() {
                         say(format!("Failed to prepare the channels: {e}"));
@@ -561,11 +644,27 @@ impl Core {
                 }
                 IrcEvent::Authenticated { account } => {
                     say(format!("Logged in as {account}"));
-                    self.update_status(|status| status.account = Some(account));
+                    let was_needed = self.needs_login();
+                    self.update_status(|status| {
+                        status.account = Some(account);
+                        if was_needed {
+                            status.problem = None;
+                        }
+                    });
+                    if was_needed && self.status.connection == Connection::Online {
+                        self.rejoin_wait = MIN_REJOIN;
+                        self.rejoin();
+                    }
                 }
                 IrcEvent::AuthFailed { reason } => {
                     say(format!("Login failed: {reason}"));
-                    self.update_status(|status| status.problem = Some(format!("Login failed: {reason}")));
+                    let mut problem = format!("Login failed: {reason}");
+                    if let Some(active) = self.active.as_mut().filter(|active| active.auth_required.is_some()) {
+                        problem += &format!(". Staying out of the channels, and trying again in {}", lasted(active.login_wait));
+                        active.login_retry = Some(Instant::now() + active.login_wait);
+                        active.login_wait = (active.login_wait * 2).min(MAX_LOGIN_RETRY);
+                    }
+                    self.update_status(|status| status.problem = Some(problem));
                 }
                 IrcEvent::Disconnected { reason } => {
                     self.pending.push(Record::Disconnected {
@@ -647,11 +746,19 @@ impl Core {
     /// Joins again the channels we were in, and keeps trying the ones that refuse.
     fn rejoin(&mut self) {
         self.rejoin = None;
+        if self.needs_login() {
+            return;
+        }
         let conversations = match self.store.conversations() {
             Ok(conversations) => conversations,
             Err(e) => return say(format!("Failed to read the channels: {e}")),
         };
         let Some(active) = &mut self.active else { return };
+        if active.auth_required == Some(AuthMethod::Q) {
+            // In QuakeNet, it is this mode that hides the address of who is logged in
+            let nick = active.client.nick().to_string();
+            let _ = active.client.set_mode(&nick, "+x", &[]);
+        }
         let network = self.status.network.as_deref().unwrap_or_default();
         let mut names = String::new();
         let mut refused = Vec::new();
@@ -681,6 +788,18 @@ impl Core {
         self.rejoin_wait = (self.rejoin_wait * 2).min(MAX_REJOIN);
     }
 
+    /// Leaves a line to be written. If that is failing for too long, it is lost: the memory is not for the log.
+    fn keep(&mut self, traffic: Traffic) {
+        // One poll may have more than the limit, and is not a problem
+        if self.log_retry.is_some() && (self.pending_lines >= MAX_PENDING_LINES || self.pending_bytes >= MAX_PENDING_BYTES) {
+            self.lost += 1;
+            return;
+        }
+        self.pending_lines += 1;
+        self.pending_bytes += traffic.bytes.len();
+        self.pending.push(Record::Line(traffic));
+    }
+
     fn write_log(&mut self) {
         if self.pending.is_empty() || self.log_retry.is_some_and(|at| at > Instant::now()) {
             return;
@@ -689,9 +808,18 @@ impl Core {
         match self.store.write(&self.pending, |name| features.fold(name)) {
             Ok(written) => {
                 self.pending.clear();
+                (self.pending_lines, self.pending_bytes) = (0, 0);
                 if self.log_retry.take().is_some() {
                     say("Writing the log again");
-                    self.update_status(|status| status.problem = None);
+                    self.log_warning = None;
+                    let lost = std::mem::take(&mut self.lost);
+                    if lost > 0 {
+                        let time = chrono::Local::now().format("%Y-%m-%d %H:%M");
+                        let text = format!("{lost} lines were lost until {time}, because the log could not be written");
+                        say(&text);
+                        self.loss = Some((text, Instant::now()));
+                    }
+                    self.update_status(|_| {});
                 }
                 for id in written.opened {
                     if let Err(e) = self.broadcast_conversation(id) {
@@ -704,10 +832,16 @@ impl Core {
             }
             Err(e) => {
                 if self.log_retry.is_none() {
-                    say(format!("Failed to write the log, and keeping it in memory: {e}"));
+                    say(format!("Failed to write the log: {e}. Keeping up to {MAX_PENDING_LINES} lines in memory"));
                 }
                 self.log_retry = Some(Instant::now() + Duration::from_secs(1));
-                self.update_status(|status| status.problem = Some(format!("Failed to write the log: {e}")));
+                let consequence = match self.lost {
+                    0 => format!("After {MAX_PENDING_LINES} lines, the new ones will be lost"),
+                    // Not the number, which would be another warning for each line
+                    _ => "New messages are being lost".to_string(),
+                };
+                self.log_warning = Some(format!("The log can't be written ({e}), so new messages are not shown. {consequence}"));
+                self.update_status(|_| {});
             }
         }
     }

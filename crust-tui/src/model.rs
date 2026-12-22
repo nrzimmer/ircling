@@ -308,6 +308,9 @@ impl Model {
         self.problem = None;
         self.pending.clear();
         self.requests.clear();
+        if let Some(warning) = hello.status.warning.clone().filter(|_| hello.status.warning != self.status.warning) {
+            self.record(warning, true);
+        }
         self.status = hello.status;
         self.networks = hello.networks;
         let mut old = std::mem::take(&mut self.chats);
@@ -835,6 +838,9 @@ impl Model {
             Event::Status { status } => {
                 if let Some(problem) = status.problem.clone().filter(|_| status.problem != self.status.problem) {
                     self.note(problem);
+                }
+                if let Some(warning) = status.warning.clone().filter(|_| status.warning != self.status.warning) {
+                    self.note(warning);
                 }
                 self.status = status;
             }

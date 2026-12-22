@@ -189,6 +189,7 @@ export class State {
     switch (event.type) {
       case "status":
         if (event.status.problem && event.status.problem !== this.status.problem) this.note(event.status.problem);
+        if (event.status.warning && event.status.warning !== this.status.warning) this.note(event.status.warning);
         this.status = event.status;
         break;
       case "networks":

@@ -8,6 +8,7 @@ use crate::{impl_dirty, impl_resize};
 use crossterm::cursor::MoveTo;
 use crossterm::style::Color;
 use crossterm::QueueableCommand;
+use crust_proto::raw::show_name;
 use message::{local_time, ChatMessage};
 use std::io;
 use std::ops::Range;
@@ -176,9 +177,10 @@ impl Chat {
         let mut parts = Vec::new();
         let mut start = TIME_WIDTH;
         for nick in message.nicks() {
-            if let Some(i) = text[start..].find(nick) {
-                parts.push((start + i..start + i + nick.len(), Target::Nick(nick.into())));
-                start += i + nick.len();
+            let shown = show_name(nick);
+            if let Some(i) = text[start..].find(&shown) {
+                parts.push((start + i..start + i + shown.len(), Target::Nick(nick.into())));
+                start += i + shown.len();
             }
         }
         for (i, part) in find_urls(&text).into_iter().enumerate() {

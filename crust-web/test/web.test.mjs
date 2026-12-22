@@ -4,7 +4,7 @@ import { test } from "node:test";
 
 import { run } from "../public/commands.js";
 import { State } from "../public/state.js";
-import { describe, findLinks, mentions, parseFormatting, stripFormatting } from "../public/text.js";
+import { describe, findLinks, mentions, parseFormatting, showCodes, showName, stripFormatting } from "../public/text.js";
 
 const line = (seq, params = ["#c", `m${seq}`], more = {}) => ({
   seq, at: seq, direction: "in", complete: true, text: "text", nick: "a", command: "PRIVMSG", params, ...more,
@@ -59,6 +59,15 @@ test("formatting", () => {
     { text: "e", styles: [], fg: null, bg: null },
   ]);
   assert.equal(stripFormatting("\x0312,x\x1b[2J\x9b\x7f olá 🦀"), ",x[2J olá 🦀");
+});
+
+test("shows what deceives", () => {
+  assert.equal(stripFormatting("a_\u202egpj.exe\u2069 שלום 👩\u200d💻"), "a_gpj.exe שלום 👩\u200d💻");
+  assert.equal(showName("an\u200ba\u202eé"), "an·a·é");
+  assert.equal(showCodes("a\u202eb\u200b\u{e0041}"), "a<U+202E>b<U+200B><U+E0041>");
+  assert.deepEqual(findLinks("http://a/\u200bb"), [{ text: "http://a/%E2%80%8Bb", url: "http://a/%E2%80%8Bb" }]);
+  const join = describe(line(1, ["#c"], { command: "JOIN", nick: "a\u200b" }), "channel");
+  assert.equal(join.text, "→ a· joined");
 });
 
 test("links and mentions", () => {

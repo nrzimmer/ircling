@@ -4,7 +4,7 @@ import { COMMANDS, run } from "./commands.js";
 import { Connection } from "./connection.js";
 import { Lines, element, fillText } from "./lines.js";
 import { State } from "./state.js";
-import { stripFormatting } from "./text.js";
+import { showName, stripFormatting } from "./text.js";
 
 const TOKEN = "crust-token";
 const CURRENT = "crust-current";
@@ -114,11 +114,11 @@ function draw() {
   const elsewhere = unread - (chat?.info.unread ?? 0);
   $("elsewhere").hidden = elsewhere === 0;
   $("elsewhere").textContent = elsewhere;
-  document.title = `${unread ? `(${unread}) ` : ""}${chat?.info.name ?? "crust"}`;
+  document.title = `${unread ? `(${unread}) ` : ""}${showName(chat?.info.name ?? "crust")}`;
 }
 
 function drawStatus(chat) {
-  const { network, connection, problem, retry_at, nick } = state.status;
+  const { network, connection, problem, warning, retry_at, nick } = state.status;
   let text = "";
   if (offline) text = offline;
   else if (!network) text = "Not connected to a network. Use /connect";
@@ -132,17 +132,18 @@ function drawStatus(chat) {
       drawStatus.timer = setTimeout(schedule, 1000);
     }
   } else if (chat?.info.kind === "channel" && !chat.info.joined) text = "You are not in this channel";
+  if (warning && !offline) text = `⚠ ${stripFormatting(warning)}${text ? ` | ${text}` : ""}`;
   if (raw) text += `${text ? " | " : ""}Showing the lines as they were. /log goes back`;
   if ($("status").textContent !== text) $("status").textContent = text;
 
-  $("name").textContent = chat?.info.name ?? "";
+  $("name").textContent = showName(chat?.info.name ?? "");
   const topic = chat ? chat.info.topic || (chat.info.kind === "private" ? "Private conversation" : "") : "";
   if ($("topic").dataset.text !== topic) {
     $("topic").dataset.text = topic;
     $("topic").replaceChildren();
     fillText($("topic"), topic);
   }
-  $("nick").textContent = nick ?? "";
+  $("nick").textContent = showName(nick ?? "");
   $("leave").hidden = !chat;
 }
 
@@ -166,7 +167,7 @@ function drawChats() {
     item.classList.toggle("unread", unread > 0);
     item.classList.toggle("away", away);
     const button = element("button");
-    button.append(element("span", "name", name));
+    button.append(element("span", "name", showName(name)));
     if (unread) button.append(element("span", "badge", unread > 999 ? "999+" : String(unread)));
     if (current) button.setAttribute("aria-current", "true");
     button.onclick = () => goTo(id);
@@ -192,7 +193,7 @@ function drawMembers(chat) {
   const items = members.map(([nick, symbol]) => {
     const item = element("li");
     const button = element("button");
-    button.append(element("span", "symbol", symbol), element("span", "name", nick));
+    button.append(element("span", "symbol", symbol), element("span", "name", showName(nick)));
     button.onclick = () => {
       hideLists();
       state.query(nick);
@@ -253,7 +254,7 @@ $("leave").onclick = async () => {
   const chat = state.current;
   if (!chat) return;
   if (chat.info.joined) {
-    $("question").textContent = `Leave ${chat.info.name}? The log is kept.`;
+    $("question").textContent = `Leave ${showName(chat.info.name)}? The log is kept.`;
     if ((await ask($("confirm"))) !== "ok") return;
   }
   state.leave(chat.info.id);
@@ -436,5 +437,9 @@ visualViewport?.addEventListener("resize", () => {
 });
 
 const token = localStorage.getItem(TOKEN);
-if (token) enter(token);
+// Only with HTTPS or in the same computer. Otherwise, the token would pass without encryption
+if (!isSecureContext) {
+  askToken("This page needs HTTPS, to protect the token.");
+  for (const field of $("login").querySelectorAll("input, button")) field.disabled = true;
+} else if (token) enter(token);
 else askToken();

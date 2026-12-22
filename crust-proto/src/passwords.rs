@@ -1,4 +1,4 @@
-//! Keeps passwords out of what we report and store.
+//! Keeps passwords, and the keys of channels, out of what we report and store.
 
 use crate::raw::RawMessage;
 
@@ -24,6 +24,36 @@ const PASSWORD_COMMANDS: [&str; 17] = [
     "VERIFY",
 ];
 
+/// Cuts a line after some of the parameters, and puts `***` in place of the others.
+fn hide_after(line: &str, message: &RawMessage, params: usize) -> String {
+    let before = usize::from(line.trim_start().starts_with('@')) + usize::from(message.source.is_some()) + 1;
+    let mut end = 0;
+    for _ in 0..before + params {
+        let start = end + line[end..].len() - line[end..].trim_start_matches(' ').len();
+        end = line[start..].find(' ').map_or(line.len(), |i| start + i);
+    }
+    format!("{} ***", &line[..end])
+}
+
+/// Hides the key in modes such as `+k key`. Which of the others have an argument depends on the server, so if
+/// there are several all the arguments are hidden.
+fn hide_key(line: &str, message: &RawMessage) -> Option<String> {
+    let position = match message.command.as_str() {
+        "MODE" => 1,
+        // The answer with the modes of a channel
+        "324" => 2,
+        _ => return None,
+    };
+    let mut words = message.params.get(position..)?.iter().flat_map(|param| param.split_whitespace());
+    let has_key = words.next()?.contains('k') && words.next().is_some();
+    has_key.then(|| hide_after(line, message, position + 1))
+}
+
+/// Replaces the key of a channel in a line we received with `***`. `None` if there isn't one.
+pub fn hide_received(line: &str) -> Option<String> {
+    hide_key(line, &RawMessage::parse(line)?)
+}
+
 /// Replaces what may be a password in a line we send with `***`.
 pub fn hide(line: &str) -> String {
     let Some(message) = RawMessage::parse(line) else { return line.to_string() };
@@ -41,6 +71,8 @@ pub fn hide(line: &str) -> String {
 
     let command = &message.command;
     let hidden = match (command.as_str(), params.as_slice()) {
+        ("JOIN", [_, _, ..]) => Some(hide_after(line, &message, 1)),
+        ("MODE", _) => hide_key(line, &message),
         ("PASS", _) => Some("PASS ***".to_string()),
         ("OPER", [name, ..]) => Some(format!("OPER {name} ***")),
         ("AUTHENTICATE", [data]) if !["PLAIN", "+", "*"].contains(data) => Some("AUTHENTICATE ***".to_string()),
@@ -69,6 +101,10 @@ mod tests {
             ("privmsg #c,nickserv :IDENTIFY secret", "PRIVMSG #c,nickserv :IDENTIFY ***"),
             ("ns IDENTIFY secret", "NS IDENTIFY ***"),
             ("NICKSERV :IDENTIFY secret", "NICKSERV IDENTIFY ***"),
+            ("JOIN #a,#b secret,other", "JOIN #a,#b ***"),
+            ("join  #a :secret", "join  #a ***"),
+            ("MODE #a +k secret", "MODE #a +k ***"),
+            ("MODE #a -k+o secret me", "MODE #a -k+o ***"),
         ] {
             assert_eq!(hide(line), expected);
         }
@@ -79,8 +115,32 @@ mod tests {
             "PRIVMSG Q@CServe.quakenet.org :CHALLENGE",
             "PRIVMSG #c :identify with your heart",
             "privmsg  friend :hi",
+            "JOIN #a,#b",
+            "MODE #a +o k",
+            "MODE #a +k",
         ] {
             assert_eq!(hide(line), line);
+        }
+    }
+
+    #[test]
+    fn hides_keys_in_what_we_receive() {
+        for (line, expected) in [
+            (":a!u@h MODE #c +k secret", ":a!u@h MODE #c +k ***"),
+            ("@time=1 :a!u@h MODE #c +k :secret", "@time=1 :a!u@h MODE #c +k ***"),
+            (":a!u@h MODE #c :+k secret", ":a!u@h MODE #c :+k ***"),
+            (":srv 324 me #c +ntlk 10 secret", ":srv 324 me #c +ntlk ***"),
+        ] {
+            assert_eq!(hide_received(line).as_deref(), Some(expected));
+        }
+        for line in [
+            ":srv 324 me #c +nt",
+            ":a!u@h MODE #c +o kim",
+            ":a!u@h JOIN #c account :Name",
+            ":a!u@h PRIVMSG #c :MODE #c +k x",
+            "",
+        ] {
+            assert_eq!(hide_received(line), None);
         }
     }
 }

@@ -143,8 +143,39 @@ pub fn strip_formatting(text: &str) -> String {
                 chars.next();
                 chars.next_if(char::is_ascii_digit);
             }
-        } else if !ch.is_control() {
+        } else if !ch.is_control() && !reorders(ch) {
             result.push(ch);
+        }
+    }
+    result
+}
+
+/// Characters that make the text around them be shown in another order, as in a file name with the end in the middle.
+/// Languages written from right to left don't depend on them.
+pub fn reorders(ch: char) -> bool {
+    matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Characters that are not seen. Some languages and emojis need them, but they can make two names look the same.
+pub fn is_invisible(ch: char) -> bool {
+    matches!(ch,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2065}' | '\u{206a}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// A name with a dot in place of what can't be seen, so that it doesn't look like another one.
+pub fn show_name(name: &str) -> String {
+    name.chars().map(|ch| if reorders(ch) || is_invisible(ch) { '·' } else { ch }).collect()
+}
+
+/// A text with the codes of what can't be seen, except the formatting.
+pub fn show_codes(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match reorders(ch) || is_invisible(ch) {
+            true => result += &format!("<U+{:04X}>", ch as u32),
+            false => result.push(ch),
         }
     }
     result
@@ -161,6 +192,13 @@ pub fn decode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_what_deceives() {
+        assert_eq!(strip_formatting("a_\u{202e}gpj.exe\u{2069} שלום 👩\u{200d}💻"), "a_gpj.exe שלום 👩\u{200d}💻");
+        assert_eq!(show_name("an\u{200b}a\u{202e}é"), "an·a·é");
+        assert_eq!(show_codes("a\u{202e}b\u{200b}\x02"), "a<U+202E>b<U+200B>\x02");
+    }
 
     #[test]
     fn parses_every_part_of_a_line() {

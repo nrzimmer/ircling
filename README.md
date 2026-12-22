@@ -30,6 +30,8 @@ systemctl --user enable --now crustd
 loginctl enable-linger # on a server, to keep it running when you log out
 ```
 
+Or run it [in a container](#in-a-container).
+
 Then open `crust-tui`:
 
 - `/connect <host> [+]<port>` adds a network and connects to it, with TLS if there is a `+`. The next times,
@@ -47,7 +49,8 @@ Then open `crust-tui`:
   `~/.local/state/crust-tui/history.db`, without what may have a password.
 - Tab completes nicks, yours included, and channels that start with `#`. If there are several, it shows them, and the next Tabs go
   through them, like zsh. Shift+Tab goes back, Enter accepts and Esc undoes it.
-- `/log` shows every line as it was on the network.
+- `/log` shows every line as it was on the network, with the codes of the characters that can't be seen. Outside of it,
+  the ones that change the order of the text are removed, and the invisible ones in names appear as `·`.
 - What can be clicked is underlined when the mouse is over it.
 - A double click on a nick, in the log or in the list, opens a private conversation.
 - Shift+click opens a link in the browser. Most terminals do it by themselves, with the whole address even if it is
@@ -79,7 +82,10 @@ connection, besides the ones you were in, so to leave one of them for good take 
 
 There are also:
 
-- `listen`: address for the interfaces, `127.0.0.1:7667` by default
+- `listen`: address for the interfaces, `127.0.0.1:7667` by default. It has to be one of the same computer, since there
+  is no encryption. Only the variable `CRUSTD_LISTEN`, made for containers, accepts others.
+- `disk_warning`: warns in the interfaces when the disk of the log has less than this, in MiB, 1024 by default, and
+  again each time that half of what was left is gone
 - `max_lines`: the most lines of the log in each answer, 1000 by default
 - `allowed_origins`: sites whose pages may connect, such as `["https://irc.example.org"]`
 
@@ -99,7 +105,8 @@ The terminal interface, in `~/.config/crust-tui`. Everything is optional:
 - `page`: how many more lines to load when going back
 
 **The token gives access to the whole log and to your IRC connection.** To use the daemon from another computer, do
-not open its port: put a proxy with TLS in front of it, and use `wss://` in `url`. In nginx:
+not open its port: put a proxy with TLS in front of it, and use `wss://` in `url`. With `ws://`, `crust-tui` only
+connects to the same computer. In nginx, without the limits that [crust-web/nginx.conf](crust-web/nginx.conf) has:
 
 ```nginx
 location /ws {
@@ -110,6 +117,31 @@ location /ws {
     proxy_read_timeout 90s;
 }
 ```
+
+## In a container
+
+With podman, without root. The configuration is in `~/srv/crust/config/crust`, and the log and the token are in
+`~/srv/crust/data/crust`:
+
+```sh
+podman build -t crustd .
+mkdir -p ~/srv/crust/config ~/srv/crust/data
+# The first time, to create the configuration. Stop it with Ctrl+C when it is listening
+podman run -it --rm --userns keep-id:uid=1000,gid=1000 \
+  -v ~/srv/crust/config:/config:Z -v ~/srv/crust/data:/data:Z crustd
+
+mkdir -p ~/.config/containers/systemd
+cp crustd/crustd.container ~/.config/containers/systemd/
+systemctl --user daemon-reload
+systemctl --user start crustd
+loginctl enable-linger # to keep it running when you log out
+```
+
+The port is published only in `127.0.0.1`, for a proxy with TLS in the same computer. Don't use `--network host`, which
+would open it to the network. To update, build again and restart the service.
+
+To bring a log that you already have, stop the daemon and copy `~/.config/crust` to `~/srv/crust/config/` and the
+folder `~/.local/share/crust` to `~/srv/crust/data/`.
 
 ## Web interface
 
@@ -131,7 +163,7 @@ with a container:
 podman run -d --rm --name crust-web --network host --security-opt label=disable \
   -v "$PWD/crust-web/public:/var/www/crust:ro" \
   -v "$PWD/crust-web/nginx.local.conf:/etc/nginx/conf.d/default.conf:ro" \
-  docker.io/library/nginx:1.24-alpine
+  docker.io/library/nginx:stable-alpine
 ```
 
 Its tests are `node --test crust-web/test/web.test.mjs`.
@@ -161,20 +193,27 @@ Add the login to the network in `~/.config/crust`, then restart the daemon. Clie
 - `q` answers a challenge from the Q bot, without sending the password.
 - `sasl` uses SASL PLAIN and needs TLS.
 
+With `"auth_required": true` in the network, beside `auth`, the daemon stays out of the channels while the login fails,
+and keeps trying. It is for networks where the login is what hides your address. In QuakeNet it also sets the mode
+`+x`, which hides it.
+
 Channels are joined only after the login ends. The passwords are stored as plain text, in a file that only
 your user can read.
 
 ## Log
 
 All the traffic with the servers goes to the SQLite database `~/.local/share/crust/log.db`, including what is
-never shown, such as `PING` and malformed lines. Nothing is ever deleted.
+never shown, such as `PING` and malformed lines. Nothing is ever deleted, so the interfaces warn when the disk is getting
+full. If the log can't be written, up to 1000 lines wait in memory and the next ones are lost, which the interfaces
+also tell.
 
 - `connections` has one row for each connection.
 - `lines` has one row for each line, received (`direction` is `in`) or sent (`out`), both as it was (`line`) and
   parsed (`nick`, `command`, `params`...). When the text is not valid UTF-8, `raw` has the original bytes.
 - `conversations` and `conversation_lines` tell the conversations of each line, and its number in each one.
 
-Passwords you send to the server or to services such as NickServ and Q are replaced with `***`.
+Passwords you send to the server or to services such as NickServ and Q are replaced with `***`, and so are the keys of
+channels, sent or received. The key of a channel you are in is only in `conversations`, to join it again.
 
 ```sql
 -- Conversation in a channel, with the local time

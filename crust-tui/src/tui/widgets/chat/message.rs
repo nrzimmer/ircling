@@ -1,7 +1,9 @@
 use chrono::{DateTime, Local, NaiveDate};
 use crossterm::style::Color;
-use crust_proto::raw::{parse_ctcp, strip_formatting};
+use crust_proto::raw::{parse_ctcp, show_codes, show_name, strip_formatting};
 use crust_proto::{Direction, Kind, Line};
+
+use crate::tui::links::show_urls;
 
 /// A line of the log as people read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,21 +135,24 @@ impl ChatMessage {
         nicks.iter().map(|nick| nick.as_str()).filter(is_person).collect()
     }
 
-    /// Color and text, without control characters.
+    /// Color and text, without control characters. The names are as [`show_name`] gives them.
     pub fn render(&self) -> (Color, String) {
         let reason = |text: &str| if text.is_empty() { String::new() } else { format!(" ({text})") };
         let (color, text) = match self {
-            ChatMessage::FromUser { nick, text, ours: false } => (Color::Reset, format!("<{nick}> {text}")),
-            ChatMessage::FromUser { nick, text, ours: true } => (Color::Cyan, format!("<{nick}> {text}")),
-            ChatMessage::Action { nick, text } => (Color::Magenta, format!("* {nick} {text}")),
-            ChatMessage::Notice { nick, text } => (Color::Yellow, format!("-{nick}- {text}")),
-            ChatMessage::Join { nick } => (Color::DarkGreen, format!("→ {nick} joined")),
-            ChatMessage::Leave { nick, reason: text } => (Color::DarkGrey, format!("← {nick} left{}", reason(text))),
-            ChatMessage::Quit { nick, reason: text } => (Color::DarkGrey, format!("← {nick} quit{}", reason(text))),
-            ChatMessage::Kick { nick, kicked_by, reason: text } => (Color::Red, format!("← {nick} was kicked by {kicked_by}{}", reason(text))),
-            ChatMessage::Nick { old, new } => (Color::DarkGreen, format!("{old} is now known as {new}")),
-            ChatMessage::Mode { mode, changed_by } => (Color::DarkGrey, format!("{changed_by} sets mode {mode}")),
-            ChatMessage::Topic { topic, changed_by } => (Color::DarkGreen, format!("{changed_by} changed the topic to: {topic}")),
+            ChatMessage::FromUser { nick, text, ours: false } => (Color::Reset, format!("<{}> {text}", show_name(nick))),
+            ChatMessage::FromUser { nick, text, ours: true } => (Color::Cyan, format!("<{}> {text}", show_name(nick))),
+            ChatMessage::Action { nick, text } => (Color::Magenta, format!("* {} {text}", show_name(nick))),
+            ChatMessage::Notice { nick, text } => (Color::Yellow, format!("-{}- {text}", show_name(nick))),
+            ChatMessage::Join { nick } => (Color::DarkGreen, format!("→ {} joined", show_name(nick))),
+            ChatMessage::Leave { nick, reason: text } => (Color::DarkGrey, format!("← {} left{}", show_name(nick), reason(text))),
+            ChatMessage::Quit { nick, reason: text } => (Color::DarkGrey, format!("← {} quit{}", show_name(nick), reason(text))),
+            ChatMessage::Kick { nick, kicked_by, reason: text } => (
+                Color::Red,
+                format!("← {} was kicked by {}{}", show_name(nick), show_name(kicked_by), reason(text)),
+            ),
+            ChatMessage::Nick { old, new } => (Color::DarkGreen, format!("{} is now known as {}", show_name(old), show_name(new))),
+            ChatMessage::Mode { mode, changed_by } => (Color::DarkGrey, format!("{} sets mode {}", show_name(changed_by), show_name(mode))),
+            ChatMessage::Topic { topic, changed_by } => (Color::DarkGreen, format!("{} changed the topic to: {topic}", show_name(changed_by))),
             ChatMessage::ChangeDay { date } => (Color::Blue, format!("── {} ──", date.format("%Y-%m-%d"))),
             ChatMessage::Info { message } => (Color::DarkGrey, message.clone()),
             ChatMessage::Note { message } => (Color::Red, format!("! {message}")),
@@ -156,10 +161,10 @@ impl ChatMessage {
                     Direction::In => (Color::DarkGrey, "<<<"),
                     Direction::Out => (Color::Cyan, ">>>"),
                 };
-                (color, format!("{arrow} {text}"))
+                (color, format!("{arrow} {}", show_codes(text)))
             }
         };
-        (color, strip_formatting(&text))
+        (color, show_urls(&strip_formatting(&text)))
     }
 }
 
@@ -194,5 +199,7 @@ mod tests {
         }
         assert_eq!(show(Direction::Out, "PRIVMSG #c :hi").as_deref(), Some("<me> hi"));
         assert_eq!(show(Direction::Out, "MODE #c"), None);
+        let deceiving = ":a\u{200b}!u@h PRIVMSG #c :\u{202e}x http://a/\u{200b}b \u{200b}";
+        assert_eq!(show(Direction::In, deceiving).as_deref(), Some("<a·> x http://a/%E2%80%8Bb \u{200b}"));
     }
 }

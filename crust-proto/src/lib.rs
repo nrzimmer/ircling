@@ -258,6 +258,9 @@ pub struct Status {
     pub account: Option<String>,
     /// What is wrong, such as why the connection ended or the login failed
     pub problem: Option<String>,
+    /// What may make the log lose lines, or already did. Unlike a problem, it has nothing to do with the network
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// When the daemon will try to connect again
     pub retry_at: Option<i64>,
 }

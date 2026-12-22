@@ -6,6 +6,7 @@ use crate::{impl_dirty, impl_resize};
 use crossterm::cursor::MoveTo;
 use crossterm::style::Color;
 use crossterm::QueueableCommand;
+use crust_proto::raw::show_name;
 use std::io;
 use unicode_width::UnicodeWidthStr;
 
@@ -62,6 +63,7 @@ impl Draw for NickList {
             for i in 0..self.size.height {
                 let (color, text) = self.list.get(i as usize).map_or((Color::Reset, ""), |(color, text)| (*color, text));
                 out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
+                let text = &show_name(text);
                 // After the symbol
                 let nick = 1..text.width();
                 let hovered = Some(&nick).filter(|_| self.hovered == Some(i));

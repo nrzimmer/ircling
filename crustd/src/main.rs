@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use crust_proto::files;
 use crustd::config::{request_config, Config};
 use crustd::report::{self, say};
-use crustd::Daemon;
+use crustd::{Daemon, LISTEN};
 
 fn main() -> ExitCode {
     match run() {
@@ -30,9 +30,14 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("Failed to save {}: {e}", config_path.display()))?;
     }
 
+    let listen = match std::env::var(LISTEN) {
+        Ok(address) => Some(address.parse().map_err(|_| format!("{LISTEN} is not an address with a port: {address:?}"))?),
+        Err(_) => None,
+    };
+
     report::enable();
     say(format!("crustd {}", env!("CARGO_PKG_VERSION")));
-    let mut daemon = Daemon::start(config_path, &data)?;
+    let mut daemon = Daemon::start(config_path, &data, listen)?;
     say(format!("Listening on ws://{}/ws", daemon.address));
     say(format!("Clients need the token in {}", files::token(&data).display()));
     let result = daemon.wait();

@@ -1,5 +1,20 @@
 // How the lines of IRC are read by people. Here everything is data: only the view makes elements.
 
+// Characters that make the text around them be shown in another order. Languages written from right to left don't
+// depend on them.
+const REORDERING = /[\u202a-\u202e\u2066-\u2069]/g;
+// The ones above and the ones that are not seen. Some languages and emojis need them, but they can make two names
+// look the same.
+const HIDDEN =
+  /[\u202a-\u202e\u2066-\u2069\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2060-\u2065\u206a-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u{e0000}-\u{e0fff}]/gu;
+
+/** A name with a dot in place of what can't be seen, so that it doesn't look like another one. */
+export const showName = (name) => name.replace(HIDDEN, "·");
+
+/** A text with the codes of what can't be seen, except the formatting. */
+export const showCodes = (text) =>
+  text.replace(HIDDEN, (ch) => `<U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
+
 /** Splits a CTCP message in command and arguments, or returns null. */
 function parseCtcp(text) {
   const match = /^\x01([^ \x01]+) ?([^]*?)\x01?$/.exec(text);
@@ -12,6 +27,7 @@ function parseCtcp(text) {
  */
 export function describe(line, kind) {
   const nick = line.nick ?? "";
+  const who = showName(nick);
   const { command, params } = line;
   const param = (i) => params[i] ?? "";
   const from = (i) => params.slice(i).join(" ");
@@ -22,26 +38,26 @@ export function describe(line, kind) {
   if (command === "PRIVMSG" || command === "NOTICE") {
     const ctcp = parseCtcp(param(1));
     if (ctcp?.command === "ACTION") return { type: "action", nick, text: ctcp.args, own: sent };
-    if (ctcp) return info(`CTCP ${ctcp.command} from ${nick} ${ctcp.args}`);
+    if (ctcp) return info(`CTCP ${ctcp.command} from ${who} ${ctcp.args}`);
     return { type: command === "PRIVMSG" ? "message" : "notice", nick, text: param(1), own: sent };
   }
   // The server confirms what we ask for
   if (command === "PING" || command === "PONG" || sent) return null;
   switch (command) {
     case "JOIN":
-      return { type: "join", text: `→ ${nick} joined` };
+      return { type: "join", text: `→ ${who} joined` };
     case "PART":
-      return { type: "leave", text: `← ${nick} left${reason(param(1))}` };
+      return { type: "leave", text: `← ${who} left${reason(param(1))}` };
     case "QUIT":
-      return { type: "leave", text: `← ${nick} quit${reason(param(0))}` };
+      return { type: "leave", text: `← ${who} quit${reason(param(0))}` };
     case "KICK":
-      return { type: "kick", text: `← ${param(1)} was kicked by ${nick}${reason(param(2))}` };
+      return { type: "kick", text: `← ${showName(param(1))} was kicked by ${who}${reason(param(2))}` };
     case "NICK":
-      return { type: "join", text: `${nick} is now known as ${param(0)}` };
+      return { type: "join", text: `${who} is now known as ${showName(param(0))}` };
     case "MODE":
-      return info(`${nick} sets mode ${from(1)}`);
+      return info(`${who} sets mode ${showName(from(1))}`);
     case "TOPIC":
-      return { type: "join", text: `${nick} changed the topic to: ${param(1)}` };
+      return { type: "join", text: `${who} changed the topic to: ${param(1)}` };
   }
   if (kind === "channel") {
     if (command === "332") return info(`Topic: ${param(2)}`);
@@ -72,7 +88,8 @@ export function parseFormatting(text) {
     } else if (TOGGLES[token]) {
       if (!styles.delete(TOGGLES[token])) styles.add(TOGGLES[token]);
     } else if (token >= " " && !/^[\x7f-\x9f]/.test(token)) {
-      parts.push({ text: token, styles: [...styles], fg, bg });
+      const shown = token.replace(REORDERING, "");
+      if (shown) parts.push({ text: shown, styles: [...styles], fg, bg });
     }
   }
   return parts;
@@ -99,8 +116,10 @@ export function findLinks(text) {
     }
     if (!URL.canParse(url)) continue;
     if (match.index > end) parts.push({ text: text.slice(end, match.index) });
-    parts.push({ text: url, url });
     end = match.index + url.length;
+    // Leads to the same place, but nothing of it is hidden
+    url = url.replace(HIDDEN, encodeURIComponent);
+    parts.push({ text: url, url });
   }
   if (end < text.length) parts.push({ text: text.slice(end) });
   return parts;
