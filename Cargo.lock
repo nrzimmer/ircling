@@ -129,7 +129,6 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "bytes",
- "crossterm",
  "lazy_static",
  "rcgen",
  "rusqlite",
@@ -137,6 +136,13 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "crust-tui"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
  "time",
 ]
 

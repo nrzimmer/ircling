@@ -1,21 +1,25 @@
-use crate::client::{Client, Log, UserInfo};
+use crate::client::{Client, Event, Log, UserInfo};
 use crate::config::Config;
-use crossterm::cursor::MoveTo;
-use crossterm::{terminal, QueueableCommand};
-use std::cell::RefCell;
-use std::io::Write;
-use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
 mod app;
-// The interface does not use everything the client offers yet
+// Not everything the client offers is used yet
 #[allow(dead_code, unused_imports)]
 mod client;
 mod config;
-mod tui;
 
+/// For now, connects to the server given as `<host> [+]<port>` and prints what happens.
 pub fn main() -> Result<(), usize> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (host, tls, port) = match parse_server(&args) {
+        Some(server) => server,
+        None => {
+            eprintln!("Usage: {} <host> [+]<port>  (+ for TLS)", app::name());
+            return Err(2);
+        }
+    };
+
     let config = match Config::load() {
         Err(e) => {
             eprintln!("{e}");
@@ -63,30 +67,27 @@ pub fn main() -> Result<(), usize> {
         }
     }
 
-    thread::sleep(Duration::from_millis(1000));
-    let (w, h) = terminal::size().unwrap();
-    for _ in 0..h {
-        println!();
+    let result = if tls { client.connect_tls(host, port) } else { client.connect(host, port) };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        return Err(1);
     }
-
-    let client = Rc::new(RefCell::new(client));
-
-    let _ = terminal::enable_raw_mode();
-
-    let mut frame = tui::Window::new(w, h, client);
-    if let Err(e) = frame.run() {
-        finalize(h);
-        println!("{e}");
-        return Err(3);
+    loop {
+        for event in client.poll() {
+            println!("{event}");
+            if let Event::Disconnected { .. } = event {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(16));
     }
-
-    finalize(h);
-    Ok(())
 }
 
-fn finalize(h: u16) {
-    let mut out = std::io::stdout();
-    let _ = out.queue(MoveTo(0, h + 1));
-    let _ = out.flush();
-    let _ = terminal::disable_raw_mode();
+fn parse_server(args: &[String]) -> Option<(&str, bool, u16)> {
+    let [host, port] = args else { return None };
+    let (tls, port) = match port.strip_prefix('+') {
+        Some(port) => (true, port),
+        None => (false, port.as_str()),
+    };
+    Some((host, tls, port.parse().ok()?))
 }

@@ -1,13 +1,15 @@
 A simple IRC client written in rust
 
-## Connecting
+## State
 
-`/connect <host> <port>` connects without encryption, and `/connect <host> +<port>` with TLS.
+The client is becoming a daemon, with interfaces that connect to it. For now:
+
+- `cargo run -- <host> <port>` connects without encryption and prints what happens. Use `+<port>` for TLS.
+- `cargo run -p crust-tui` opens the terminal interface, which is not connected to anything yet.
 
 ## Logging in automatically
 
-Add the server to `~/.config/crust`, next to `user`. The `address` must be the host given to `/connect`
-(`/c` uses `irc.quakenet.org`).
+Add the server to `~/.config/crust`, next to `user`. The `address` must be the host given on the command line.
 
 ```json
 "servers": [
