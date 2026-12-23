@@ -21,8 +21,21 @@ The daemon answers each one, in order, with the same `id`, and sends events at a
 {"type": "event", "event": {"type": "read", "conversation": 3, "seq": 120}}
 ```
 
-`hello` must be the first request. The token is in the file `token` of the data folder of the daemon. A wrong
-token or version closes the connection. Pages in a browser must also be in `allowed_origins`.
+`hello` must be the first request. A wrong token or version closes the connection.
+
+## Who may connect
+
+- Programs send a `token` in `hello`: one made by `crustd access add`, or the one in the file `token` of the data folder
+  of the daemon.
+- Pages in a browser, which are the requests with an `Origin`, must be in `allowed_origins`, and send `hello` without a
+  token. What counts is the cookie of their session, that the browser sends when opening the WebSocket. A page gets it
+  with `POST /login`, with `{"password": "..."}`, and erases it with `POST /logout`. Both answer 204, or another status
+  with a text that tells the problem. After too many wrong passwords it is 429, with `Retry-After`.
+
+A client whose token or session is revoked is disconnected in a few seconds, and gets the error `unauthorized` when it
+tries again.
+
+## State
 
 The answer to `hello` has the whole state: `status`, `networks`, `conversations` and `members`. From then on, the
 events tell every change, without gaps: what is not in the greeting comes as an event. A client that is too slow

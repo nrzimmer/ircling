@@ -32,7 +32,9 @@ pub enum Command {
     /// Must be the first one.
     Hello {
         version: u32,
-        token: String,
+        /// Of a program. Pages don't send it, since they have the cookie of the login.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
 
     /// Connects to a network of the configuration, leaving the current one.
@@ -155,7 +157,7 @@ pub enum Message {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// Wrong token, or no `hello`. The daemon closes the connection.
+    /// Wrong token, no session, or no `hello`. The daemon closes the connection.
     Unauthorized,
     /// Not the version of the daemon. It closes the connection.
     Version,

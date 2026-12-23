@@ -89,7 +89,10 @@ fn greet(config: &Config) -> Result<(Socket, Hello), String> {
     set_timeout(&mut socket, GREETING_TIMEOUT).map_err(|e| e.to_string())?;
     let request = Request {
         id: 0,
-        request: Command::Hello { version: VERSION, token },
+        request: Command::Hello {
+            version: VERSION,
+            token: Some(token),
+        },
     };
     socket.send(encode(&request)).map_err(|e| e.to_string())?;
     let start = Instant::now();

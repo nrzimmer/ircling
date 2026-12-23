@@ -22,9 +22,9 @@
 
     <form id="login" hidden>
       <h1>crust</h1>
-      <label for="token">Token of the daemon</label>
-      <input id="token" type="password" autocomplete="current-password" required />
-      <p class="hint">It is in <code>~/.local/share/crust/token</code>, in the computer where crustd runs. It is kept in this browser.</p>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required />
+      <p class="hint">Create or change it with <code>crustd access password</code>, in the computer where crustd runs. This browser stays logged in while it is used at least once a month.</p>
       <p id="login-problem" class="problem" role="alert"></p>
       <button class="primary">Connect</button>
     </form>
@@ -98,7 +98,7 @@
         <dl id="commands"></dl>
         <p>Anything else you type is said in the conversation. To say something that starts with /, type // instead.</p>
         <div class="buttons">
-          <button value="forget">Forget the token</button>
+          <button value="logout">Log out</button>
           <button value="cancel" class="primary">Close</button>
         </div>
       </form>

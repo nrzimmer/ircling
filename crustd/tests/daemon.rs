@@ -115,7 +115,7 @@ impl Client {
         let mut client = Self::open(daemon);
         let command = Command::Hello {
             version: VERSION,
-            token: daemon.token.clone(),
+            token: Some(daemon.token.clone()),
         };
         match client.request(command) {
             Ok(Response::Hello(hello)) => (client, hello),
@@ -552,7 +552,10 @@ fn changes_the_networks() {
 fn only_talks_to_who_has_the_token() {
     let home = Home::new(1, 1000);
     let daemon = home.start();
-    let hello = |version, token: &str| Command::Hello { version, token: token.into() };
+    let hello = |version, token: &str| Command::Hello {
+        version,
+        token: Some(token.into()),
+    };
     assert_eq!(Client::open(&daemon).request(hello(VERSION, "wrong")), Err(ErrorCode::Unauthorized));
     assert_eq!(Client::open(&daemon).request(hello(VERSION + 1, &daemon.token)), Err(ErrorCode::Version));
     let mut client = Client::open(&daemon);
@@ -597,10 +600,174 @@ fn only_talks_to_who_has_the_token() {
     daemon.stop();
 
     #[cfg(unix)]
-    for file in ["token", "config", "log.db"] {
+    for file in ["token", "config", "log.db", "access.db"] {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(home.0.join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
     }
+}
+
+/// Sends a request to the daemon as a page would, and returns the status, the cookie and the body.
+fn post(daemon: &Daemon, path: &str, headers: &str, body: &str) -> (u16, Option<String>, String) {
+    let mut stream = TcpStream::connect(daemon.address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let length = body.len();
+    let head = format!("POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {length}\r\n{headers}\r\n");
+    stream.write_all((head + body).as_bytes()).unwrap();
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let cookie = head.lines().find_map(|line| line.strip_prefix("set-cookie: ")).map(String::from);
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), cookie, body.to_string())
+}
+
+/// Waits for the daemon to close a connection.
+fn wait_closed(client: &mut Client) {
+    loop {
+        match client.socket.read() {
+            Ok(Frame::Close(_)) | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::Protocol(_)) => return,
+            Ok(_) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn pages_enter_with_the_password() {
+    let home = Home::new(1, 100);
+    let path = home.0.join("config");
+    let config = fs::read_to_string(&path)
+        .unwrap()
+        .replacen('{', "{\"allowed_origins\": [\"https://irc.example.org\"],", 1);
+    fs::write(&path, config).unwrap();
+    let daemon = home.start();
+    let page = "Origin: https://irc.example.org\r\nUser-Agent: X (Linux) Firefox/1\r\nX-Forwarded-For: 192.0.2.7\r\n";
+    let body = |password: &str| serde_json::json!({ "password": password }).to_string();
+    let right = body("a good password");
+    let access = |arguments: &[&str]| crustd::admin::run(&home.0, arguments);
+
+    assert_eq!(post(&daemon, "/login", page, &right).0, 409);
+    set_password(&home, "a good password");
+    // Only pages that are allowed, even with the right password
+    assert_eq!(post(&daemon, "/login", "", &right).0, 403);
+    assert_eq!(post(&daemon, "/login", "Origin: https://evil.example\r\n", &right).0, 403);
+    assert_eq!(post(&daemon, "/login", page, "{}").0, 400);
+    assert_eq!(post(&daemon, "/login", page, &"x".repeat(9000)).0, 400);
+    let (status, cookie, text) = post(&daemon, "/login", page, &body("wrong"));
+    assert_eq!((status, cookie, text.as_str()), (401, None, "Wrong password"));
+
+    let (status, cookie, _) = post(&daemon, "/login", page, &right);
+    let cookie = cookie.unwrap();
+    assert_eq!(status, 204);
+    let (secret, attributes) = cookie.split_once("; ").unwrap();
+    assert!(secret.starts_with("__Host-crust="));
+    assert_eq!(attributes, "Path=/; Max-Age=34560000; HttpOnly; SameSite=Strict; Secure");
+
+    let open = |cookie: &str, token: Option<String>| {
+        let mut request = format!("ws://{}/ws", daemon.address).into_client_request().unwrap();
+        request.headers_mut().insert("Origin", "https://irc.example.org".parse().unwrap());
+        request.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        request.headers_mut().insert("X-Forwarded-For", "192.0.2.7".parse().unwrap());
+        let (socket, _) = tungstenite::connect(request).unwrap();
+        let mut client = Client {
+            socket,
+            next_id: 1,
+            events: Vec::new(),
+        };
+        let answer = client.request(Command::Hello { version: VERSION, token });
+        (client, answer)
+    };
+    let (mut first, answer) = open(secret, None);
+    assert!(matches!(answer, Ok(Response::Hello(_))));
+    // Neither a wrong cookie nor a token are good for a page, and a cookie is not good for a program
+    assert_eq!(open("__Host-crust=0", None).1, Err(ErrorCode::Unauthorized));
+    assert_eq!(open("a=b", Some(daemon.token.clone())).1, Err(ErrorCode::Unauthorized));
+    let token = secret.split_once('=').unwrap().1.to_string();
+    let hello = |token| Command::Hello { version: VERSION, token };
+    assert_eq!(Client::open(&daemon).request(hello(Some(token))), Err(ErrorCode::Unauthorized));
+    assert_eq!(Client::open(&daemon).request(hello(None)), Err(ErrorCode::Unauthorized));
+
+    let list = access(&["list"]).unwrap();
+    assert!(
+        list.contains("web-1") && list.contains("192.0.2.7") && list.contains("Firefox in Linux"),
+        "{list}"
+    );
+
+    // Logging out ends only that session
+    let (_, other, _) = post(&daemon, "/login", page, &right);
+    let other = other.unwrap().split(';').next().unwrap().to_string();
+    let (mut second, _) = open(&other, None);
+    let (status, cookie, _) = post(&daemon, "/logout", &format!("{page}Cookie: {secret}\r\n"), "");
+    assert_eq!(status, 204);
+    assert!(cookie.unwrap().starts_with("__Host-crust=; Path=/; Max-Age=0;"));
+    wait_closed(&mut first);
+    assert_eq!(open(secret, None).1, Err(ErrorCode::Unauthorized));
+    let (mut third, answer) = open(&other, None);
+    assert!(answer.is_ok());
+    access(&["revoke", "web-2"]).unwrap();
+    wait_closed(&mut second);
+    wait_closed(&mut third);
+
+    // Who guesses has to wait, even if then it is right, but not the others
+    for _ in 0..5 {
+        assert_eq!(post(&daemon, "/login", page, &body("wrong")).0, 401);
+    }
+    let (status, _, text) = post(&daemon, "/login", page, &right);
+    assert_eq!((status, text.as_str()), (429, "Too many wrong passwords. Try again in 1 min"));
+    assert_eq!(post(&daemon, "/login", &page.replace("192.0.2.7", "192.0.2.8"), &right).0, 204);
+    daemon.stop();
+}
+
+/// As a person does, with another process.
+fn set_password(home: &Home, password: &str) {
+    let data = home.0.join("crust");
+    // The program uses a folder inside of XDG_DATA_HOME
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&home.0, &data).unwrap();
+    let mut process = Process::new(env!("CARGO_BIN_EXE_crustd"))
+        .args(["access", "password"])
+        .env("XDG_DATA_HOME", &home.0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    process.stdin.take().unwrap().write_all(format!("{password}\n").as_bytes()).unwrap();
+    assert!(process.wait().unwrap().success());
+    fs::remove_file(data).unwrap();
+}
+
+#[test]
+fn revokes_the_token_of_a_program() {
+    let home = Home::new(1, 100);
+    let daemon = home.start();
+    let access = |arguments: &[&str]| crustd::admin::run(&home.0, arguments);
+    let token = |name| access(&["add", name]).unwrap().rsplit('"').nth(1).unwrap().to_string();
+    let (one, two) = (token("one"), token("two"));
+    let enter = |token: &str| {
+        let mut client = Client::open(&daemon);
+        let hello = Command::Hello {
+            version: VERSION,
+            token: Some(token.to_string()),
+        };
+        let answer = client.request(hello);
+        (client, answer.is_ok())
+    };
+    let ((mut first, true), (mut second, true)) = (enter(&one), enter(&two)) else {
+        panic!()
+    };
+    let (mut local, _) = Client::connect(&daemon);
+
+    access(&["revoke", "one"]).unwrap();
+    wait_closed(&mut first);
+    assert!(!enter(&one).1);
+    access(&["revoke", "local"]).unwrap();
+    wait_closed(&mut local);
+    assert!(!enter(&daemon.token).1);
+    // Nothing happened to the other
+    second.request(Command::Disconnect).unwrap();
+    assert!(enter(&two).1);
+
+    assert!(access(&["revoke", "one"]).is_err() && access(&["add", "two"]).is_err() && access(&["dance"]).is_err());
+    daemon.stop();
 }
 
 /// The protocol must work in a browser, so a client in JavaScript reads the log and checks it.

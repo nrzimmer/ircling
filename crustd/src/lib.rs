@@ -4,23 +4,27 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
-use std::{fs, thread};
 
 use crust_proto::files;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 
+use crate::access::Access;
 use crate::config::Config;
 use crate::core::{Core, Input};
 use crate::disk::Disk;
 use crate::server::Shared;
 use crate::store::Store;
 
+mod access;
+pub mod admin;
 pub mod config;
 mod core;
 mod disk;
+mod login;
 pub mod report;
 mod server;
 mod store;
@@ -31,6 +35,7 @@ pub const LISTEN: &str = "CRUSTD_LISTEN";
 
 pub struct Daemon {
     pub address: SocketAddr,
+    /// The one of the file
     pub token: String,
     runtime: Runtime,
     core: mpsc::Sender<Input>,
@@ -40,13 +45,13 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Starts with the configuration in a file and the log and token in the folder `data`. The `listen` of the
+    /// Starts with the configuration in a file and the log and the tokens in the folder `data`. The `listen` of the
     /// configuration can only be an address of this computer, but the one given here can be any.
     pub fn start(config_path: PathBuf, data: &Path, listen: Option<SocketAddr>) -> Result<Self, String> {
         let config = Config::load(&config_path)?.ok_or_else(|| format!("{} doesn't exist", config_path.display()))?;
         if listen.is_none() && !config.listen.ip().is_loopback() {
             return Err(format!(
-                "Refusing to listen on {}: the token and the conversations would pass without encryption. Use 127.0.0.1 and a proxy with TLS. \
+                "Refusing to listen on {}: the tokens and the conversations would pass without encryption. Use 127.0.0.1 and a proxy with TLS. \
                  In a container, set {LISTEN}.",
                 config.listen
             ));
@@ -64,7 +69,8 @@ impl Daemon {
             .map_err(|e| format!("Failed to listen on {listen}: {e}"))?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
 
-        let token = load_token(&files::token(data)).map_err(|e| format!("Failed to create the token: {e}"))?;
+        let access = Access::open(data)?;
+        let token = access.local_token().map_err(|e| format!("Failed to read the token: {e}"))?;
         let log_path = data.join("log.db");
         let store = files::create_private(&log_path)
             .map_err(|e| e.to_string())
@@ -82,7 +88,8 @@ impl Daemon {
         let mut allowed_origins = config.allowed_origins;
         allowed_origins.extend(["127.0.0.1", "localhost"].map(|host| format!("http://{host}:{}", address.port())));
         let shared = Shared {
-            token: token.clone(),
+            access,
+            attempts: Mutex::default(),
             allowed_origins,
             core: sender.clone(),
             sessions: AtomicU64::new(1),
@@ -130,21 +137,4 @@ impl Daemon {
         // Time for the clients to receive the last messages
         self.runtime.shutdown_timeout(Duration::from_millis(500));
     }
-}
-
-/// Reads the secret of the clients, creating it the first time.
-fn load_token(path: &Path) -> std::io::Result<String> {
-    if let Ok(token) = fs::read_to_string(path) {
-        let token = token.trim();
-        if !token.is_empty() {
-            files::make_private(path)?;
-            return Ok(token.to_string());
-        }
-    }
-    let mut bytes = [0u8; 32];
-    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| std::io::Error::other("no random numbers"))?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    files::create_private(path)?;
-    files::write_private(path, format!("{token}\n").as_bytes())?;
-    Ok(token)
 }

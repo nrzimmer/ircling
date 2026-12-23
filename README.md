@@ -18,7 +18,7 @@ crustd # the first time, in a terminal: asks for your nicks and creates ~/.confi
 ```
 
 The daemon tells in its output when it connects, loses the connection and tries again, enters and leaves channels, and
-when clients connect, leave or are lost. Messages and tokens are never in it. With systemd, see it with
+when clients connect, leave or are lost. Messages, tokens and passwords are never in it. With systemd, see it with
 `journalctl --user -u crustd -f`.
 
 To leave the daemon always running, stop it and use the systemd service:
@@ -100,13 +100,13 @@ The terminal interface, in `~/.config/crust-tui`. Everything is optional:
 }
 ```
 
-- `token`: the content of `~/.local/share/crust/token` in the computer of the daemon. Not needed if it is the same one.
+- `token`: made by `crustd access add`, as told [below](#who-may-enter). Not needed in the computer of the daemon.
 - `days`: how much of the log to load when connecting
 - `page`: how many more lines to load when going back
 
-**The token gives access to the whole log and to your IRC connection.** To use the daemon from another computer, do
+To use the daemon from another computer, do
 not open its port: put a proxy with TLS in front of it, and use `wss://` in `url`. With `ws://`, `crust-tui` only
-connects to the same computer. In nginx, without the limits that [crust-web/nginx.conf](crust-web/nginx.conf) has:
+connects to the same computer. In nginx, without the web interface and the limits that [crust-web/nginx.conf](crust-web/nginx.conf) has:
 
 ```nginx
 location /ws {
@@ -114,13 +114,36 @@ location /ws {
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_read_timeout 90s;
 }
 ```
 
+## Who may enter
+
+**Any of these gives access to the whole log and to your IRC connection.** Each one can be taken away without changing the
+others:
+
+```sh
+crustd access list              # who may enter, and when and from where it was last used
+crustd access add notebook      # creates a token for crust-tui in another computer
+crustd access password          # creates or changes the password of the web interface
+crustd access revoke notebook   # a name of the list. Who is using it is out in a few seconds
+```
+
+- **Terminal interface**: one token for each computer, valid until it is revoked. The one in `~/.local/share/crust/token`,
+  called `local`, is for the computer of the daemon. Use `crustd access revoke local` to replace it.
+- **Web interface**: a password, which starts a session in that browser. In the list they have names such as `web-3`. A
+  session ends with "Log out" in Help, when it is revoked, after 30 days without use, or 400 days after the login.
+  Changing the password ends all of them.
+
+After 5 wrong passwords an address has to wait, from 1 minute to 1 hour. After 100 in an hour, from any address, nobody can
+log in until the hour ends, but who is already in stays. Tokens and sessions are kept only as hashes, in
+`~/.local/share/crust/access.db`. Revoking doesn't erase the copy of the log that `crust-tui` keeps in its computer.
+
 ## In a container
 
-With podman, without root. The configuration is in `~/srv/crust/config/crust`, and the log and the token are in
+With podman, without root. The configuration is in `~/srv/crust/config/crust`, and the log and the tokens are in
 `~/srv/crust/data/crust`:
 
 ```sh
@@ -137,6 +160,8 @@ systemctl --user start crustd
 loginctl enable-linger # to keep it running when you log out
 ```
 
+The commands about [who may enter](#who-may-enter) run inside it, as in `podman exec -it crustd crustd access list`.
+
 The port is published only in `127.0.0.1`, for a proxy with TLS in the same computer. Don't use `--network host`, which
 would open it to the network. To update, build again and restart the service.
 
@@ -148,15 +173,15 @@ folder `~/.local/share/crust` to `~/srv/crust/data/`.
 It is only static files, without anything to build or install. In the server:
 
 1. Copy the content of `crust-web/public` to a folder of nginx, such as `/var/www/crust`.
-2. Use [crust-web/nginx.conf](crust-web/nginx.conf) as the example of the site. It serves the files and passes `/ws`, in
-   the same folder, to the daemon. HTTPS is needed, since the token passes there.
+2. Use [crust-web/nginx.conf](crust-web/nginx.conf) as the example of the site. It serves the files and passes `/ws`, `/login`
+   and `/logout`, in the same folder, to the daemon. HTTPS is needed, since the password passes there.
 3. Put the address in `allowed_origins`, in `~/.config/crust`, and restart the daemon.
+4. Create the password with `crustd access password`.
 
-Then open it and enter the token, which stays in that browser. In a phone, "Add to home screen" makes it look like an
-app. F1 or Help has the keys and commands, which are the same ones of `crust-tui`. To change the token, erase the file of
-the old one and restart the daemon: every client needs the new one.
+Then open it and log in. In a phone, "Add to home screen" makes it look like an
+app. F1 or Help has the keys and commands, which are the same ones of `crust-tui`.
 
-To use it only in the same computer, put `http://localhost:8080` in `allowed_origins`, restart the daemon, and serve it
+To use it only in the same computer, create the password, put `http://localhost:8080` in `allowed_origins`, restart the daemon, and serve it
 with a container:
 
 ```sh

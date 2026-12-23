@@ -1,5 +1,6 @@
-//! The WebSocket where clients connect.
+//! Where clients connect: the WebSocket, and the login of the page.
 
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -9,14 +10,16 @@ use axum::extract::ws::{Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use crust_proto::{lasted, Command, ErrorCode, Message, Request, VERSION};
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, timeout, Instant};
 
+use crate::access::{Access, Pass};
 use crate::core::Input;
+use crate::login::{self, Attempts};
 use crate::report::say;
 
 /// The largest request. IRC lines are small, but a pasted text becomes many of them.
@@ -27,11 +30,15 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Without an answer to the pings for this long, the client is gone.
 const PING_TIMEOUT: Duration = Duration::from_secs(75);
+/// How often to see if a client was revoked.
+const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Messages waiting for a slow client.
 const QUEUE: usize = 4096;
 
 pub struct Shared {
-    pub token: String,
+    pub access: Access,
+    /// Wrong passwords
+    pub attempts: Mutex<Attempts>,
     pub allowed_origins: Vec<String>,
     pub core: mpsc::Sender<Input>,
     pub sessions: AtomicU64,
@@ -41,24 +48,76 @@ pub struct Shared {
     pub strangers: Arc<Semaphore>,
 }
 
+impl Shared {
+    /// Browsers let any page connect to any address, but tell which page it is.
+    pub fn allows(&self, origin: &str) -> bool {
+        self.allowed_origins.iter().any(|allowed| origin == allowed)
+    }
+}
+
+/// The page that is making a request. Other programs don't send it. If it can't be read, it is empty.
+pub fn origin_of(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::ORIGIN).map(|origin| origin.to_str().unwrap_or_default())
+}
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Who is in the other side. A proxy tells who is behind it, at the end of the list. Without a proxy anyone can send
+/// that, but then it is someone of this computer.
+pub struct Peer {
+    pub address: IpAddr,
+    direct: SocketAddr,
+}
+
+impl Peer {
+    pub fn new(direct: SocketAddr, headers: &HeaderMap) -> Self {
+        let forwarded = headers.get_all("x-forwarded-for").iter().next_back().and_then(|value| value.to_str().ok());
+        let real = forwarded.and_then(|list| list.split(',').next_back()?.trim().parse().ok());
+        Self {
+            address: real.unwrap_or(direct.ip()),
+            direct,
+        }
+    }
+}
+
+impl fmt::Display for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.address == self.direct.ip() {
+            return write!(f, "{}", self.direct);
+        }
+        write!(f, "{} through {}", self.address, self.direct.ip())
+    }
+}
+
+/// What a connection has to prove who it is.
+enum Credential {
+    /// Another program, that sends its token in `hello`
+    Token,
+    /// A page, with the cookie of its session if it has one. It doesn't use tokens, which last forever and scripts
+    /// could read.
+    Session(Option<String>),
+}
+
 pub fn router(shared: Arc<Shared>) -> Router {
-    Router::new().route("/ws", get(upgrade)).with_state(shared)
+    Router::new()
+        .route("/ws", get(upgrade))
+        .route("/login", post(login::log_in))
+        .route("/logout", post(login::log_out))
+        .with_state(shared)
 }
 
 async fn upgrade(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
-    // A proxy tells who is behind it. It is only informative, since anyone can send it.
-    let forwarded = headers.get("x-forwarded-for").and_then(|value| value.to_str().ok());
-    let address = match forwarded.and_then(|list| list.split(',').next_back()?.trim().parse::<IpAddr>().ok()) {
-        Some(real) => format!("{real} through {}", peer.ip()),
-        None => peer.to_string(),
-    };
-    // Browsers let any page connect to any address, but tell which page it is. Other programs don't.
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        if !shared.allowed_origins.iter().any(|allowed| origin == allowed.as_str()) {
-            say(format!("Refused a page of {} from {address}", String::from_utf8_lossy(origin.as_bytes())));
+    let peer = Peer::new(peer, &headers);
+    let credential = match origin_of(&headers) {
+        Some(origin) if !shared.allows(origin) => {
+            say(format!("Refused a page of {origin} from {peer}"));
             return StatusCode::FORBIDDEN.into_response();
         }
-    }
+        Some(origin) => Credential::Session(login::session(&headers, origin).map(String::from)),
+        None => Credential::Token,
+    };
     let Ok(place) = shared.strangers.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -66,24 +125,24 @@ async fn upgrade(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectIn
     upgrade
         .max_message_size(MAX_REQUEST)
         .max_frame_size(MAX_REQUEST)
-        .on_upgrade(move |socket| serve(socket, shared, address, place))
+        .on_upgrade(move |socket| serve(socket, shared, peer, credential, place))
 }
 
-async fn serve(mut socket: WebSocket, shared: Arc<Shared>, address: String, place: OwnedSemaphorePermit) {
-    let greeting = greet(&mut socket, &shared.token).await;
+async fn serve(mut socket: WebSocket, shared: Arc<Shared>, peer: Peer, credential: Credential, place: OwnedSemaphorePermit) {
+    let greeting = greet(&mut socket, &shared.access, credential, peer.address).await;
     drop(place);
-    let id = match greeting {
-        Ok(id) => id,
+    let (id, pass) = match greeting {
+        Ok(greeted) => greeted,
         Err(Some(refusal)) => {
             if let Message::Error { message, .. } = &refusal {
-                say(format!("Refused a client from {address}: {message}"));
+                say(format!("Refused a client from {peer}: {message}"));
             }
             let _ = send(&mut socket, &refusal).await;
             let _ = socket.send(Frame::Close(None)).await;
             return;
         }
         Err(None) => {
-            say(format!("A connection from {address} ended without saying hello"));
+            say(format!("A connection from {peer} ended without saying hello"));
             return;
         }
     };
@@ -94,9 +153,9 @@ async fn serve(mut socket: WebSocket, shared: Arc<Shared>, address: String, plac
     }
     let since = Instant::now();
     let count = shared.connected.fetch_add(1, Ordering::Relaxed) + 1;
-    say(format!("Client {session} connected from {address}. {count} connected"));
+    say(format!("Client {session} connected from {peer} as {}. {count} connected", pass.name()));
 
-    let reason = relay(&mut socket, session, messages, &shared).await;
+    let reason = relay(&mut socket, session, &pass, messages, &shared).await;
 
     let _ = shared.core.send(Input::Closed { session });
     let count = shared.connected.fetch_sub(1, Ordering::Relaxed) - 1;
@@ -104,8 +163,9 @@ async fn serve(mut socket: WebSocket, shared: Arc<Shared>, address: String, plac
 }
 
 /// Passes messages both ways until the connection ends, and tells how it did.
-async fn relay(socket: &mut WebSocket, session: u64, mut messages: Receiver<Arc<str>>, shared: &Shared) -> String {
+async fn relay(socket: &mut WebSocket, session: u64, pass: &Pass, mut messages: Receiver<Arc<str>>, shared: &Shared) -> String {
     let mut ping = interval(PING_INTERVAL);
+    let mut check = interval(CHECK_INTERVAL);
     let mut last_received = Instant::now();
     loop {
         tokio::select! {
@@ -148,6 +208,12 @@ async fn relay(socket: &mut WebSocket, session: u64, mut messages: Receiver<Arc<
                     return "was disconnected by the daemon".to_string();
                 }
             }
+            _ = check.tick() => {
+                if !shared.access.is_valid(pass, now()) {
+                    let _ = timeout(HELLO_TIMEOUT, socket.send(Frame::Close(None))).await;
+                    return "was revoked".to_string();
+                }
+            }
             _ = ping.tick() => {
                 if last_received.elapsed() > PING_TIMEOUT {
                     return "was lost (stopped answering)".to_string();
@@ -160,8 +226,8 @@ async fn relay(socket: &mut WebSocket, session: u64, mut messages: Receiver<Arc<
     }
 }
 
-/// Waits for a valid `hello` and returns its id, or what to answer before closing.
-async fn greet(socket: &mut WebSocket, token: &str) -> Result<u64, Option<Message>> {
+/// Waits for a valid `hello` and returns its id and who it is, or what to answer before closing.
+async fn greet(socket: &mut WebSocket, access: &Access, credential: Credential, address: IpAddr) -> Result<(u64, Pass), Option<Message>> {
     let first = timeout(HELLO_TIMEOUT, async {
         loop {
             match socket.recv().await {
@@ -177,14 +243,21 @@ async fn greet(socket: &mut WebSocket, token: &str) -> Result<u64, Option<Messag
             id,
             request: Command::Hello { version, token: given },
         }) => {
-            if aws_lc_rs::constant_time::verify_slices_are_equal(given.as_bytes(), token.as_bytes()).is_err() {
-                return Err(Some(error(Some(id), ErrorCode::Unauthorized, "Wrong token".to_string())));
-            }
+            let (pass, refusal) = match credential {
+                Credential::Token => (access.check_token(&given.unwrap_or_default(), address, now()), "Wrong token"),
+                Credential::Session(Some(secret)) => (access.check_session(&secret, address, now()), "The session ended"),
+                Credential::Session(None) => (Ok(None), "Not logged in"),
+            };
+            let pass = match pass {
+                Ok(Some(pass)) => pass,
+                Ok(None) => return Err(Some(error(Some(id), ErrorCode::Unauthorized, refusal.to_string()))),
+                Err(e) => return Err(Some(error(Some(id), ErrorCode::Internal, format!("Failed to check who is entering: {e}")))),
+            };
             if version != VERSION {
                 let message = format!("The daemon uses version {VERSION} of the protocol");
                 return Err(Some(error(Some(id), ErrorCode::Version, message)));
             }
-            Ok(id)
+            Ok((id, pass))
         }
         _ => Err(Some(error(None, ErrorCode::Unauthorized, "Expected hello".to_string()))),
     }

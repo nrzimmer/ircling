@@ -11,7 +11,7 @@ use tungstenite::http::Uri;
 pub struct Config {
     /// Address of the daemon: `ws://`, or `wss://` if it is behind a proxy with TLS
     pub url: String,
-    /// Secret of the daemon. Without it, uses the one of a daemon in this computer.
+    /// Made by `crustd access add`. Without it, uses the one of a daemon in this computer.
     pub token: Option<String>,
     /// How many days of the log to load on start
     pub days: u32,
@@ -52,7 +52,8 @@ impl Config {
             return Ok(token.clone());
         }
         let path = files::token(&files::daemon_data().map_err(|e| e.to_string())?);
-        let token = fs::read_to_string(&path).map_err(|e| format!("no token in the config, and can't read {}: {e}", path.display()))?;
+        let token =
+            fs::read_to_string(&path).map_err(|e| format!("no token in the config (crustd access add makes one), and can't read {}: {e}", path.display()))?;
         Ok(token.trim().to_string())
     }
 }

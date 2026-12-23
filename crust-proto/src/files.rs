@@ -19,12 +19,12 @@ pub fn daemon_config() -> io::Result<PathBuf> {
     Ok(folder("XDG_CONFIG_HOME", ".config")?.join("crust"))
 }
 
-/// Folder with the log and the token of the daemon.
+/// Folder with the log and the tokens of the daemon.
 pub fn daemon_data() -> io::Result<PathBuf> {
     Ok(folder("XDG_DATA_HOME", ".local/share")?.join("crust"))
 }
 
-/// The secret that clients present to the daemon, in its data folder.
+/// The secret of the programs of this user in this computer, in the data folder of the daemon.
 pub fn token(data: &Path) -> PathBuf {
     data.join("token")
 }

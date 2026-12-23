@@ -20,9 +20,10 @@ export class Connection {
   #nextId = 1;
   #retry = null;
   #retryWait = MIN_RETRY;
-  #token = null;
+  /** Should be connected, or trying to */
+  #active = false;
 
-  /** `on` has the functions greeted(hello), event(event), lost() and refused(message). */
+  /** `on` has the functions greeted(hello), event(event), lost() and refused(code, message). */
   constructor(url, on) {
     this.url = url;
     this.on = on;
@@ -30,15 +31,16 @@ export class Connection {
     this.ready = false;
   }
 
-  start(token) {
+  /** The browser sends the cookie of the login by itself. */
+  start() {
     this.stop();
-    this.#token = token;
+    this.#active = true;
     this.#retryWait = MIN_RETRY;
     this.#open();
   }
 
   stop() {
-    this.#token = null;
+    this.#active = false;
     clearTimeout(this.#retry);
     this.#drop();
   }
@@ -51,7 +53,7 @@ export class Connection {
 
   /** The page came back, or the network changed. The connection may be dead without us knowing. */
   check() {
-    if (this.#token === null) return;
+    if (!this.#active) return;
     if (this.ready) {
       // Any answer will do, even an error
       this.#send({ type: "checksum", conversation: 0, ranges: [] }, CHECK_TIMEOUT).catch(() => {});
@@ -66,14 +68,14 @@ export class Connection {
     this.#socket = socket;
     socket.onopen = async () => {
       try {
-        const hello = await this.#send({ type: "hello", version: VERSION, token: this.#token }, ANSWER_TIMEOUT);
+        const hello = await this.#send({ type: "hello", version: VERSION }, ANSWER_TIMEOUT);
         this.ready = true;
         this.#retryWait = MIN_RETRY;
         this.on.greeted(hello);
       } catch (error) {
         if (error.code === "unauthorized" || error.code === "version") {
           this.stop();
-          this.on.refused(error.message);
+          this.on.refused(error.code, error.message);
         } else if (error.code !== "lost") {
           this.#fell(socket);
         }

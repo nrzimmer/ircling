@@ -6,7 +6,6 @@ import { Lines, element, fillText } from "./lines.js";
 import { State } from "./state.js";
 import { showName, stripFormatting } from "./text.js";
 
-const TOKEN = "crust-token";
 const CURRENT = "crust-current";
 const KEYS = [
   ["Enter", "Send. With Shift, starts another line"],
@@ -45,9 +44,11 @@ const connection = new Connection(new URL("ws", location.href).href.replace(/^ht
     if (!wasGreeted) offline += ` Is it running, with "${location.origin}" in its allowed_origins?`;
     state.lost();
   },
-  refused(message) {
-    localStorage.removeItem(TOKEN);
-    askToken(message);
+  refused(code, message) {
+    // The session was revoked or expired. Loading again takes the log out of the memory
+    if (wasGreeted) location.reload();
+    // Not being logged in is not a problem to tell
+    else askPassword(code === "unauthorized" ? "" : message);
   },
 });
 
@@ -372,12 +373,14 @@ $("open-new").onclick = async () => {
 };
 
 $("open-help").onclick = view.openHelp;
-$("help").addEventListener("close", () => {
-  if ($("help").returnValue !== "forget") return;
+$("help").addEventListener("close", async () => {
+  if ($("help").returnValue !== "logout") return;
   $("help").returnValue = "";
-  localStorage.removeItem(TOKEN);
-  localStorage.removeItem(CURRENT);
+  // Only the daemon can end the session and erase its cookie
+  const problem = await post("logout");
+  if (problem) return state.note(`Still logged in: ${problem}`);
   connection.stop();
+  localStorage.removeItem(CURRENT);
   // Without anything of the log in memory
   location.reload();
 });
@@ -396,28 +399,47 @@ describeAll(
 
 // Connection
 
-function askToken(problem = "") {
+/** Sends something to the daemon outside of the WebSocket. Resolves with what went wrong, or nothing. */
+async function post(path, content = {}) {
+  try {
+    const answer = await fetch(new URL(path, location.href), { method: "POST", body: JSON.stringify(content) });
+    if (answer.ok) return "";
+    const isText = answer.headers.get("Content-Type")?.startsWith("text/plain");
+    // The proxy answers with a page
+    return (isText && (await answer.text())) || (answer.status === 429 ? "Too many attempts. Try again later" : `Error ${answer.status} from the server`);
+  } catch {
+    return "No connection to the server";
+  }
+}
+
+function askPassword(problem = "") {
   app.hidden = true;
   $("login").hidden = false;
   $("login-problem").textContent = problem;
-  $("token").value = "";
-  $("token").focus();
+  $("password").value = "";
+  $("password").focus();
 }
 
-function enter(token) {
+function enter() {
   $("login").hidden = true;
   app.hidden = false;
-  connection.start(token);
+  connection.start();
   schedule();
   focusInput();
 }
 
-$("login").onsubmit = (event) => {
+$("login").onsubmit = async (event) => {
   event.preventDefault();
-  const token = $("token").value.trim();
-  if (!token) return;
-  localStorage.setItem(TOKEN, token);
-  enter(token);
+  const password = $("password").value;
+  const button = $("login").querySelector("button");
+  if (!password || button.disabled) return;
+  button.disabled = true;
+  $("login-problem").textContent = "";
+  const problem = await post("login", { password });
+  button.disabled = false;
+  if (problem) return askPassword(problem);
+  $("password").value = "";
+  enter();
 };
 
 // Phones stop the page in the background, and the connection dies without telling
@@ -436,10 +458,10 @@ visualViewport?.addEventListener("resize", () => {
   scrollTo(0, 0);
 });
 
-const token = localStorage.getItem(TOKEN);
-// Only with HTTPS or in the same computer. Otherwise, the token would pass without encryption
+// Older versions kept the token of the daemon here
+localStorage.removeItem("crust-token");
+// Only with HTTPS or in the same computer. Otherwise, the password would pass without encryption
 if (!isSecureContext) {
-  askToken("This page needs HTTPS, to protect the token.");
+  askPassword("This page needs HTTPS, to protect the password.");
   for (const field of $("login").querySelectorAll("input, button")) field.disabled = true;
-} else if (token) enter(token);
-else askToken();
+} else enter();

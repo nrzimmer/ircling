@@ -6,9 +6,11 @@ edition = "2021"
 [dependencies]
 crust-irc = { path = "../crust-irc" }
 crust-proto = { path = "../crust-proto" }
+argon2 = "0.6"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rpassword = "7"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1.0.194", features = ["derive"] }
