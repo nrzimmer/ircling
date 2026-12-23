@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use crust_proto::{Checksum, Command, Connection, Conversation, ErrorCode, Event, Hello, Kind, Log, Message, Network, Range, Request, Response, VERSION};
-use crustd::Daemon;
+use crustd::{Daemon, Place};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message as Frame, WebSocket};
@@ -36,7 +36,7 @@ impl Home {
     }
 
     fn start(&self) -> Daemon {
-        Daemon::start(self.0.join("config"), &self.0, None).unwrap()
+        Daemon::start(self.0.join("config"), &self.0, Place::default()).unwrap()
     }
 }
 
@@ -917,9 +917,20 @@ fn only_listens_to_this_computer() {
     let path = home.0.join("config");
     let config = fs::read_to_string(&path).unwrap().replace("127.0.0.1:0", "0.0.0.0:0");
     fs::write(&path, config).unwrap();
-    let error = Daemon::start(path.clone(), &home.0, None).err().unwrap();
+    let error = Daemon::start(path.clone(), &home.0, Place::default()).err().unwrap();
     assert!(error.contains("Refusing to listen on 0.0.0.0:0"), "{error}");
-    let daemon = Daemon::start(path, &home.0, Some(([0, 0, 0, 0], 0).into())).unwrap();
+    let daemon = Daemon::start(
+        path,
+        &home.0,
+        Place {
+            listen: Some(([0, 0, 0, 0], 0).into()),
+            origins: vec!["https://other.example".into()],
+        },
+    )
+    .unwrap();
+    // The origin of the place is allowed too
+    let from = |origin: &str| post(&daemon, "/logout", &format!("Origin: {origin}\r\n"), "").0;
+    assert_eq!((from("https://other.example"), from("https://evil.example")), (204, 403));
     assert!(daemon.address.ip().is_unspecified());
     daemon.stop();
 }

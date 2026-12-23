@@ -143,30 +143,27 @@ log in until the hour ends, but who is already in stays. Tokens and sessions are
 
 ## In a container
 
-With podman, without root. The configuration is in `~/srv/crust/config/crust`, and the log and the tokens are in
-`~/srv/crust/data/crust`:
+With Docker. The configuration and the data are in `~/srv/crust`, and belong to your user:
 
 ```sh
-podman build -t crustd .
+docker build -t crust .
 mkdir -p ~/srv/crust/config ~/srv/crust/data
+cp crustd/compose.yml ~/srv/crust/
+cd ~/srv/crust
 # The first time, to create the configuration. Stop it with Ctrl+C when it is listening
-podman run -it --rm --userns keep-id:uid=1000,gid=1000 \
-  -v ~/srv/crust/config:/config:Z -v ~/srv/crust/data:/data:Z crustd
-
-mkdir -p ~/.config/containers/systemd
-cp crustd/crustd.container ~/.config/containers/systemd/
-systemctl --user daemon-reload
-systemctl --user start crustd
-loginctl enable-linger # to keep it running when you log out
+docker compose run --rm crust
+docker compose up -d
 ```
 
-The commands about [who may enter](#who-may-enter) run inside it, as in `podman exec -it crustd crustd access list`.
+The port is published only in `127.0.0.1`, for a proxy with TLS in the same computer. Don't use the network of the host,
+which would open it to the others. To update, build again and repeat `docker compose up -d`.
 
-The port is published only in `127.0.0.1`, for a proxy with TLS in the same computer. Don't use `--network host`, which
-would open it to the network. To update, build again and restart the service.
+The commands about [who may enter](#who-may-enter) run inside it, as in `docker exec -it crust crustd access list`.
 
 To bring a log that you already have, stop the daemon and copy `~/.config/crust` to `~/srv/crust/config/` and the
 folder `~/.local/share/crust` to `~/srv/crust/data/`.
+
+Instead of `allowed_origins`, the variable `CRUSTD_ORIGINS` can have the addresses of the web interface, separated by spaces.
 
 ## Web interface
 

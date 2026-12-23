@@ -1,0 +1,26 @@
+# Runs the daemon in a container. See the README.
+services:
+  crust:
+    image: crust
+    container_name: crust
+    restart: unless-stopped
+    # The owner of the folders below
+    user: "1000:1000"
+    # Only for this computer, where the proxy with TLS is
+    ports:
+      - "127.0.0.1:7667:7667"
+    volumes:
+      - ./config:/config
+      - ./data:/data
+    environment:
+      TZ: ${TZ:-UTC}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

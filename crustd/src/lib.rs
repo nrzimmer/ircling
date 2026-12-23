@@ -32,6 +32,30 @@ mod store;
 /// Variable with an address to listen on in place of the one in the configuration. Unlike that one, it can be open
 /// to the network, as a container needs.
 pub const LISTEN: &str = "CRUSTD_LISTEN";
+/// Variable with more `allowed_origins`, separated by spaces. The same configuration can then be used in another address.
+pub const ORIGINS: &str = "CRUSTD_ORIGINS";
+
+/// What the place where the daemon runs decides, over the configuration.
+#[derive(Default)]
+pub struct Place {
+    pub listen: Option<SocketAddr>,
+    pub origins: Vec<String>,
+}
+
+impl Place {
+    /// Reads the variables.
+    pub fn from_env() -> Result<Self, String> {
+        let listen = match std::env::var(LISTEN) {
+            Ok(address) => Some(address.parse().map_err(|_| format!("{LISTEN} is not an address with a port: {address:?}"))?),
+            Err(_) => None,
+        };
+        let origins = std::env::var(ORIGINS).unwrap_or_default();
+        Ok(Self {
+            listen,
+            origins: origins.split_whitespace().map(String::from).collect(),
+        })
+    }
+}
 
 pub struct Daemon {
     pub address: SocketAddr,
@@ -46,17 +70,17 @@ pub struct Daemon {
 
 impl Daemon {
     /// Starts with the configuration in a file and the log and the tokens in the folder `data`. The `listen` of the
-    /// configuration can only be an address of this computer, but the one given here can be any.
-    pub fn start(config_path: PathBuf, data: &Path, listen: Option<SocketAddr>) -> Result<Self, String> {
+    /// configuration can only be an address of this computer, but the one of the place can be any.
+    pub fn start(config_path: PathBuf, data: &Path, place: Place) -> Result<Self, String> {
         let config = Config::load(&config_path)?.ok_or_else(|| format!("{} doesn't exist", config_path.display()))?;
-        if listen.is_none() && !config.listen.ip().is_loopback() {
+        if place.listen.is_none() && !config.listen.ip().is_loopback() {
             return Err(format!(
                 "Refusing to listen on {}: the tokens and the conversations would pass without encryption. Use 127.0.0.1 and a proxy with TLS. \
                  In a container, set {LISTEN}.",
                 config.listen
             ));
         }
-        let listen = listen.unwrap_or(config.listen);
+        let listen = place.listen.unwrap_or(config.listen);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -86,6 +110,7 @@ impl Daemon {
         });
 
         let mut allowed_origins = config.allowed_origins;
+        allowed_origins.extend(place.origins);
         allowed_origins.extend(["127.0.0.1", "localhost"].map(|host| format!("http://{host}:{}", address.port())));
         let shared = Shared {
             access,
