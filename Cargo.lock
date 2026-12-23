@@ -273,64 +273,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crust-irc"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "base64",
- "crust-proto",
- "rcgen",
- "rustls",
- "rustls-native-certs",
- "serde",
-]
-
-[[package]]
-name = "crust-proto"
-version = "0.1.0"
-dependencies = [
- "base64",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "crust-tui"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "crossterm",
- "crust-proto",
- "crustd",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "tungstenite 0.28.0",
- "unicode-width",
-]
-
-[[package]]
-name = "crustd"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "aws-lc-rs",
- "axum",
- "chrono",
- "crust-irc",
- "crust-proto",
- "rpassword",
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "tokio",
- "tungstenite 0.28.0",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -634,6 +576,64 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "ircling-irc"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "ircling-proto",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+]
+
+[[package]]
+name = "ircling-proto"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "ircling-tui"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crossterm",
+ "ircling-proto",
+ "irclingd",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tungstenite 0.28.0",
+ "unicode-width",
+]
+
+[[package]]
+name = "irclingd"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "aws-lc-rs",
+ "axum",
+ "chrono",
+ "ircling-irc",
+ "ircling-proto",
+ "rpassword",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tungstenite 0.28.0",
 ]
 
 [[package]]

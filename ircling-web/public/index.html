@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>IRCLing</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#f3f4f6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#14171c" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="icon-180.png" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <noscript>This page needs JavaScript.</noscript>
+
+    <form id="login" hidden>
+      <h1>IRCLing</h1>
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required />
+      <p class="hint">Create or change it with <code>irclingd access password</code>, in the computer where irclingd runs. This browser stays logged in while it is used at least once a month.</p>
+      <p id="login-problem" class="problem" role="alert"></p>
+      <button class="primary">Connect</button>
+    </form>
+
+    <div id="app" hidden>
+      <nav id="side" aria-label="Conversations">
+        <ul id="chats"></ul>
+        <div class="buttons">
+          <button id="open-new">+ New</button>
+          <button id="open-help">Help</button>
+        </div>
+      </nav>
+
+      <main>
+        <header>
+          <button id="show-side" class="icon narrow" aria-label="Conversations">☰<span id="elsewhere" class="badge" hidden></span></button>
+          <div id="heading">
+            <h1 id="name"></h1>
+            <p id="topic"></p>
+          </div>
+          <button id="show-members" class="icon narrow" aria-label="Members">👥</button>
+          <button id="leave" class="icon" aria-label="Leave or close this conversation" title="Leave or close this conversation">✕</button>
+        </header>
+        <p id="status" role="status"></p>
+        <div id="log" tabindex="-1">
+          <p id="older"></p>
+          <ol id="lines"></ol>
+        </div>
+        <button id="to-end" hidden>↓ Newest</button>
+        <form id="composer">
+          <span id="nick"></span>
+          <textarea id="input" rows="1" aria-label="Message" enterkeyhint="send" autocomplete="off" autocapitalize="sentences"></textarea>
+          <button class="primary" aria-label="Send">➤</button>
+        </form>
+      </main>
+
+      <aside id="members" aria-label="Members">
+        <h2 id="count"></h2>
+        <ul id="nicks"></ul>
+      </aside>
+      <div id="shade"></div>
+    </div>
+
+    <dialog id="new">
+      <form method="dialog">
+        <h2>New conversation</h2>
+        <label for="target">Channel or nick</label>
+        <input id="target" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="#channel or nick" required />
+        <div class="buttons">
+          <button value="cancel" formnovalidate>Cancel</button>
+          <button value="ok" class="primary">Open</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="confirm">
+      <form method="dialog">
+        <p id="question"></p>
+        <div class="buttons">
+          <button value="cancel">Cancel</button>
+          <button value="ok" class="primary">Leave</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="help">
+      <form method="dialog">
+        <h2 tabindex="-1" autofocus>Keys</h2>
+        <dl id="keys"></dl>
+        <h2>Commands</h2>
+        <dl id="commands"></dl>
+        <p>Anything else you type is said in the conversation. To say something that starts with /, type // instead.</p>
+        <div class="buttons">
+          <button value="logout">Log out</button>
+          <button value="cancel" class="primary">Close</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

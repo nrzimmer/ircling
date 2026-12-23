@@ -1,38 +1,40 @@
-A simple IRC client written in rust
+# IRCLing
 
-`crustd` is a daemon that stays connected to IRC and keeps the log. The interfaces connect to it, show what
+A simple IRC client written in Rust
+
+`irclingd` is a daemon that stays connected to IRC and keeps the log. The interfaces connect to it, show what
 happened while they were closed, and can be closed without leaving the network.
 
-- `crust-irc`: the IRC client, as a library
-- `crust-proto`: what the daemon and the interfaces say to each other, described in [PROTOCOL.md](PROTOCOL.md)
-- `crustd`: the daemon
-- `crust-tui`: the terminal interface
-- `crust-web`: the web interface, for computers and phones
+- `ircling-irc`: the IRC client, as a library
+- `ircling-proto`: what the daemon and the interfaces say to each other, described in [PROTOCOL.md](PROTOCOL.md)
+- `irclingd`: the daemon
+- `ircling-tui`: the terminal interface
+- `ircling-web`: the web interface, for computers and phones
 
 ## Installing
 
 ```sh
-cargo install --path crustd
-cargo install --path crust-tui
-crustd # the first time, in a terminal: asks for your nicks and creates ~/.config/crust
+cargo install --path irclingd
+cargo install --path ircling-tui
+irclingd # the first time, in a terminal: asks for your nicks and creates ~/.config/ircling
 ```
 
 The daemon tells in its output when it connects, loses the connection and tries again, enters and leaves channels, and
 when clients connect, leave or are lost. Messages, tokens and passwords are never in it. With systemd, see it with
-`journalctl --user -u crustd -f`.
+`journalctl --user -u irclingd -f`.
 
 To leave the daemon always running, stop it and use the systemd service:
 
 ```sh
 mkdir -p ~/.config/systemd/user
-cp crustd/crustd.service ~/.config/systemd/user/
-systemctl --user enable --now crustd
+cp irclingd/irclingd.service ~/.config/systemd/user/
+systemctl --user enable --now irclingd
 loginctl enable-linger # on a server, to keep it running when you log out
 ```
 
 Or run it [in a container](#in-a-container).
 
-Then open `crust-tui`:
+Then open `ircling-tui`:
 
 - `/connect <host> [+]<port>` adds a network and connects to it, with TLS if there is a `+`. The next times,
   `/connect <network>` is enough. When the connection drops, the daemon connects again and returns to the channels.
@@ -46,7 +48,7 @@ Then open `crust-tui`:
   and Ctrl+Page Down to the start and end of the day on the screen, or of the previous and next days.
 - Each conversation stays where you left it: at the end, or in the same line of the log.
 - Up and Down bring back what you typed before in the conversation, even after closing the interface. It is in
-  `~/.local/state/crust-tui/history.db`, without what may have a password.
+  `~/.local/state/ircling-tui/history.db`, without what may have a password.
 - Tab completes nicks, yours included, and channels that start with `#`. If there are several, it shows them, and the next Tabs go
   through them, like zsh. Shift+Tab goes back, Enter accepts and Esc undoes it.
 - `/log` shows every line as it was on the network, with the codes of the characters that can't be seen. Outside of it,
@@ -61,7 +63,7 @@ Then open `crust-tui`:
 
 ## Configuration
 
-The daemon, in `~/.config/crust`:
+The daemon, in `~/.config/ircling`:
 
 ```json
 {
@@ -85,13 +87,13 @@ connection, besides the ones you were in, so to leave one of them for good take 
 There are also:
 
 - `listen`: address for the interfaces, `127.0.0.1:7667` by default. It has to be one of the same computer, since there
-  is no encryption. Only the variable `CRUSTD_LISTEN`, made for containers, accepts others.
+  is no encryption. Only the variable `IRCLINGD_LISTEN`, made for containers, accepts others.
 - `disk_warning`: warns in the interfaces when the disk of the log has less than this, in MiB, 1024 by default, and
   again each time that half of what was left is gone
 - `max_lines`: the most lines of the log in each answer, 1000 by default
 - `allowed_origins`: sites whose pages may connect, such as `["https://irc.example.org"]`
 
-The terminal interface, in `~/.config/crust-tui`. Everything is optional:
+The terminal interface, in `~/.config/ircling-tui`. Everything is optional:
 
 ```json
 {
@@ -102,13 +104,13 @@ The terminal interface, in `~/.config/crust-tui`. Everything is optional:
 }
 ```
 
-- `token`: made by `crustd access add`, as told [below](#who-may-enter). Not needed in the computer of the daemon.
+- `token`: made by `irclingd access add`, as told [below](#who-may-enter). Not needed in the computer of the daemon.
 - `days`: how much of the log to load when connecting
 - `page`: how many more lines to load when going back
 
 To use the daemon from another computer, do
-not open its port: put a proxy with TLS in front of it, and use `wss://` in `url`. With `ws://`, `crust-tui` only
-connects to the same computer. In nginx, without the web interface and the limits that [crust-web/nginx.conf](crust-web/nginx.conf) has:
+not open its port: put a proxy with TLS in front of it, and use `wss://` in `url`. With `ws://`, `ircling-tui` only
+connects to the same computer. In nginx, without the web interface and the limits that [ircling-web/nginx.conf](ircling-web/nginx.conf) has:
 
 ```nginx
 location /ws {
@@ -127,74 +129,74 @@ location /ws {
 others:
 
 ```sh
-crustd access list              # who may enter, and when and from where it was last used
-crustd access add notebook      # creates a token for crust-tui in another computer
-crustd access password          # creates or changes the password of the web interface
-crustd access revoke notebook   # a name of the list. Who is using it is out in a few seconds
+irclingd access list              # who may enter, and when and from where it was last used
+irclingd access add notebook      # creates a token for ircling-tui in another computer
+irclingd access password          # creates or changes the password of the web interface
+irclingd access revoke notebook   # a name of the list. Who is using it is out in a few seconds
 ```
 
-- **Terminal interface**: one token for each computer, valid until it is revoked. The one in `~/.local/share/crust/token`,
-  called `local`, is for the computer of the daemon. Use `crustd access revoke local` to replace it.
+- **Terminal interface**: one token for each computer, valid until it is revoked. The one in `~/.local/share/ircling/token`,
+  called `local`, is for the computer of the daemon. Use `irclingd access revoke local` to replace it.
 - **Web interface**: a password, which starts a session in that browser. In the list they have names such as `web-3`. A
   session ends with "Log out" in Help, when it is revoked, after 30 days without use, or 400 days after the login.
   Changing the password ends all of them.
 
 After 5 wrong passwords an address has to wait, from 1 minute to 1 hour. After 100 in an hour, from any address, nobody can
 log in until the hour ends, but who is already in stays. Tokens and sessions are kept only as hashes, in
-`~/.local/share/crust/access.db`. Revoking doesn't erase the copy of the log that `crust-tui` keeps in its computer.
+`~/.local/share/ircling/access.db`. Revoking doesn't erase the copy of the log that `ircling-tui` keeps in its computer.
 
 ## In a container
 
-With Docker. The configuration and the data are in `~/srv/crust`, and belong to your user:
+With Docker. The configuration and the data are in `~/srv/ircling`, and belong to your user:
 
 ```sh
-docker build -t crust .
-mkdir -p ~/srv/crust/config ~/srv/crust/data
-cp crustd/compose.yml ~/srv/crust/
-cd ~/srv/crust
+docker build -t ircling .
+mkdir -p ~/srv/ircling/config ~/srv/ircling/data
+cp irclingd/compose.yml ~/srv/ircling/
+cd ~/srv/ircling
 # The first time, to create the configuration. Stop it with Ctrl+C when it is listening
-docker compose run --rm crust
+docker compose run --rm ircling
 docker compose up -d
 ```
 
 The port is published only in `127.0.0.1`, for a proxy with TLS in the same computer. Don't use the network of the host,
 which would open it to the others. To update, build again and repeat `docker compose up -d`.
 
-The commands about [who may enter](#who-may-enter) run inside it, as in `docker exec -it crust crustd access list`.
+The commands about [who may enter](#who-may-enter) run inside it, as in `docker exec -it ircling irclingd access list`.
 
-To bring a log that you already have, stop the daemon and copy `~/.config/crust` to `~/srv/crust/config/` and the
-folder `~/.local/share/crust` to `~/srv/crust/data/`.
+To bring a log that you already have, stop the daemon and copy `~/.config/ircling` to `~/srv/ircling/config/` and the
+folder `~/.local/share/ircling` to `~/srv/ircling/data/`.
 
-Instead of `allowed_origins`, the variable `CRUSTD_ORIGINS` can have the addresses of the web interface, separated by spaces.
+Instead of `allowed_origins`, the variable `IRCLINGD_ORIGINS` can have the addresses of the web interface, separated by spaces.
 
 ## Web interface
 
 It is only static files, without anything to build or install. In the server:
 
-1. Copy the content of `crust-web/public` to a folder of nginx, such as `/var/www/crust`.
-2. Use [crust-web/nginx.conf](crust-web/nginx.conf) as the example of the site. It serves the files and passes `/ws`, `/login`
+1. Copy the content of `ircling-web/public` to a folder of nginx, such as `/var/www/ircling`.
+2. Use [ircling-web/nginx.conf](ircling-web/nginx.conf) as the example of the site. It serves the files and passes `/ws`, `/login`
    and `/logout`, in the same folder, to the daemon. HTTPS is needed, since the password passes there.
-3. Put the address in `allowed_origins`, in `~/.config/crust`, and restart the daemon.
-4. Create the password with `crustd access password`.
+3. Put the address in `allowed_origins`, in `~/.config/ircling`, and restart the daemon.
+4. Create the password with `irclingd access password`.
 
 Then open it and log in. In a phone, "Add to home screen" makes it look like an
-app. F1 or Help has the keys and commands, which are the same ones of `crust-tui`.
+app. F1 or Help has the keys and commands, which are the same ones of `ircling-tui`.
 
 To use it only in the same computer, create the password, put `http://localhost:8080` in `allowed_origins`, restart the daemon, and serve it
 with a container:
 
 ```sh
-podman run -d --rm --name crust-web --network host --security-opt label=disable \
-  -v "$PWD/crust-web/public:/var/www/crust:ro" \
-  -v "$PWD/crust-web/nginx.local.conf:/etc/nginx/conf.d/default.conf:ro" \
+podman run -d --rm --name ircling-web --network host --security-opt label=disable \
+  -v "$PWD/ircling-web/public:/var/www/ircling:ro" \
+  -v "$PWD/ircling-web/nginx.local.conf:/etc/nginx/conf.d/default.conf:ro" \
   docker.io/library/nginx:stable-alpine
 ```
 
-Its tests are `node --test crust-web/test/web.test.mjs`.
+Its tests are `node --test ircling-web/test/web.test.mjs`.
 
 ## Logging in automatically
 
-Add the login to the network in `~/.config/crust`, then restart the daemon. Clients never see it.
+Add the login to the network in `~/.config/ircling`, then restart the daemon. Clients never see it.
 
 ```json
 "servers": [
@@ -226,7 +228,7 @@ your user can read.
 
 ## Log
 
-All the traffic with the servers goes to the SQLite database `~/.local/share/crust/log.db`, including what is
+All the traffic with the servers goes to the SQLite database `~/.local/share/ircling/log.db`, including what is
 never shown, such as `PING` and malformed lines. Nothing is ever deleted, so the interfaces warn when the disk is getting
 full. If the log can't be written, up to 1000 lines wait in memory and the next ones are lost, which the interfaces
 also tell.
@@ -247,5 +249,5 @@ WHERE command = 'PRIVMSG' AND params ->> 0 = '#channel'
 ORDER BY id;
 ```
 
-The terminal interface keeps a copy of what it has shown in `~/.cache/crust-tui/log.db`. It is checked against the
+The terminal interface keeps a copy of what it has shown in `~/.cache/ircling-tui/log.db`. It is checked against the
 daemon, and can be deleted.

@@ -1,7 +1,7 @@
 # Protocol
 
-Clients talk to `crustd` over a WebSocket at `/ws`, with one JSON object in each text frame. The types are in
-`crust-proto/src/lib.rs`, and `crustd/tests/client.mjs` is a small client that uses only what a browser has.
+Clients talk to `irclingd` over a WebSocket at `/ws`, with one JSON object in each text frame. The types are in
+`ircling-proto/src/lib.rs`, and `irclingd/tests/client.mjs` is a small client that uses only what a browser has.
 
 Times are in milliseconds since 1970, in UTC. Every number fits in a JavaScript number.
 
@@ -25,7 +25,7 @@ The daemon answers each one, in order, with the same `id`, and sends events at a
 
 ## Who may connect
 
-- Programs send a `token` in `hello`: one made by `crustd access add`, or the one in the file `token` of the data folder
+- Programs send a `token` in `hello`: one made by `irclingd access add`, or the one in the file `token` of the data folder
   of the daemon.
 - Pages in a browser, which are the requests with an `Origin`, must be in `allowed_origins`, and send `hello` without a
   token. What counts is the cookie of their session, that the browser sends when opening the WebSocket. A page gets it
