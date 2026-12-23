@@ -3,11 +3,10 @@
 //! Each conversation numbers its lines 1, 2, 3... and a numbered line never changes. That is what lets
 //! clients keep copies and check them.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use ircling_irc::{Client, Traffic, UserInfo};
+use ircling_irc::Traffic;
 use ircling_proto::{Checksum, Direction, Kind, Line, Log, Range, BLOCK};
 use rusqlite::{params, Connection, OptionalExtension, Result, Row, Transaction, TransactionBehavior};
 
@@ -16,7 +15,11 @@ const VERSION: i64 = 2;
 const MAX_UNREAD: u64 = 1000;
 
 /// Times are in milliseconds since 1970, in UTC.
-const SCHEMA_1: &str = "
+const SCHEMA: &str = "
+CREATE TABLE networks (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
 CREATE TABLE connections (
     id INTEGER PRIMARY KEY,
     host TEXT NOT NULL,
@@ -24,7 +27,8 @@ CREATE TABLE connections (
     tls INTEGER NOT NULL,
     connected_at INTEGER NOT NULL,
     disconnected_at INTEGER,   -- NULL if open, or if the program was killed
-    reason TEXT
+    reason TEXT,
+    network_id INTEGER REFERENCES networks (id)
 );
 CREATE TABLE lines (
     id INTEGER PRIMARY KEY,
@@ -42,18 +46,10 @@ CREATE TABLE lines (
     params TEXT                -- JSON array
 );
 CREATE INDEX lines_by_connection ON lines (connection_id);
-";
-
-const SCHEMA_2: &str = "
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 ) WITHOUT ROWID;
-CREATE TABLE networks (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
-);
-ALTER TABLE connections ADD COLUMN network_id INTEGER REFERENCES networks (id);
 CREATE TABLE conversations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     network_id INTEGER NOT NULL REFERENCES networks (id),
@@ -125,13 +121,12 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the database, creating or converting it if needed. `network_of` gives the network of an
-    /// address, for old databases.
-    pub fn open(path: &Path, network_of: impl Fn(&str) -> String) -> Result<Self> {
-        Self::prepare(Connection::open(path)?, network_of)
+    /// Opens the database, creating it if needed.
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::prepare(Connection::open(path)?)
     }
 
-    fn prepare(mut db: Connection, network_of: impl Fn(&str) -> String) -> Result<Self> {
+    fn prepare(mut db: Connection) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(1))?;
         // Doesn't wait for the disk on every write. A power failure may lose the last lines, but not
         // corrupt the file.
@@ -141,15 +136,10 @@ impl Store {
         db.set_prepared_statement_cache_capacity(64);
 
         let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut version = transaction.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        let version = transaction.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
         if version == 0 {
-            transaction.execute_batch(SCHEMA_1)?;
-            version = 1;
-        }
-        if version == 1 {
-            transaction.execute_batch(SCHEMA_2)?;
+            transaction.execute_batch(SCHEMA)?;
             transaction.execute("INSERT INTO meta VALUES ('database', lower(hex(randomblob(16))))", [])?;
-            convert_1(&transaction, network_of)?;
             transaction.pragma_update(None, "user_version", VERSION)?;
         } else if version != VERSION {
             let message = format!("unknown log version {version}");
@@ -497,37 +487,6 @@ fn append(db: &Transaction, conversation: u64, line_id: i64, at: i64) -> Result<
     Ok(seq)
 }
 
-/// Version 1 had only the lines. Finds their conversations by following again what happened.
-fn convert_1(db: &Transaction, network_of: impl Fn(&str) -> String) -> Result<()> {
-    let mut connections = HashMap::new();
-    let mut query = db.prepare("SELECT id, host FROM connections")?;
-    for row in query.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))? {
-        let (id, host) = row?;
-        let network_id = network(db, &network_of(&host))?;
-        db.execute("UPDATE connections SET network_id = ? WHERE id = ?", [network_id, id])?;
-        let user = UserInfo::new("*".into(), "*".into(), "*".into()).expect("valid user");
-        connections.insert(id, (network_id, Client::new(user, vec![])));
-    }
-
-    let mut query = db.prepare("SELECT id, connection_id, at, direction, line, raw FROM lines ORDER BY id")?;
-    let mut rows = query.query([])?;
-    while let Some(row) = rows.next()? {
-        let Some((network_id, client)) = connections.get_mut(&row.get(1)?) else {
-            continue;
-        };
-        let text: String = row.get(4)?;
-        let bytes = row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_else(|| text.into_bytes());
-        let affected = client.replay(direction(row, 3)?, &bytes);
-        let fold = |name: &str| client.features().fold(name);
-        for id in conversations_of(db, *network_id, &affected, &fold, &mut Vec::new())? {
-            append(db, id, row.get(0)?, row.get(2)?)?;
-        }
-    }
-    // Nobody wants to see all the past as new
-    db.execute("UPDATE conversations SET read_seq = last_seq", [])?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,7 +497,7 @@ mod tests {
     }
 
     fn store() -> Store {
-        let mut store = Store::prepare(Connection::open_in_memory().unwrap(), |host| host.to_string()).unwrap();
+        let mut store = Store::prepare(Connection::open_in_memory().unwrap()).unwrap();
         store.set_network("net").unwrap();
         store
     }
@@ -694,40 +653,11 @@ mod tests {
     }
 
     #[test]
-    fn converts_the_first_version() {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(SCHEMA_1).unwrap();
-        db.pragma_update(None, "user_version", 1).unwrap();
-        db.execute_batch(
-            "INSERT INTO connections VALUES (1, 'irc.net', 6667, 0, 1, 9, 'x');
-             INSERT INTO lines (connection_id, at, direction, line, complete, nick) VALUES
-                 (1, 1, 'out', 'NICK me', 1, 'me'),
-                 (1, 2, 'in', ':srv 001 me :Welcome', 1, 'srv'),
-                 (1, 3, 'in', ':me!u@h JOIN #Chan', 1, 'me'),
-                 (1, 4, 'in', ':srv 353 me = #Chan :me a', 1, 'srv'),
-                 (1, 5, 'in', ':srv 366 me #Chan :End', 1, 'srv'),
-                 (1, 6, 'out', 'PRIVMSG a :hi', 1, 'me'),
-                 (1, 7, 'in', ':a!u@h QUIT :bye', 1, 'a');",
-        )
-        .unwrap();
-        let mut store = Store::prepare(db, |host| format!("name of {host}")).unwrap();
-        store.set_network("name of irc.net").unwrap();
-        let summary = |key: &str| {
-            let conversation = get(&store, key);
-            let log = store.log(&conversation, Range::Since(0), None, 100).unwrap();
-            (conversation.name, conversation.kind, log.lines.iter().map(|line| line.at).collect::<Vec<_>>())
-        };
-        assert_eq!(summary(""), ("".to_string(), Kind::Server, vec![1, 2]));
-        assert_eq!(summary("#chan"), ("#Chan".to_string(), Kind::Channel, vec![3, 4, 5, 7]));
-        assert_eq!(summary("a"), ("a".to_string(), Kind::Private, vec![6, 7]));
-        assert_eq!(store.unread(&get(&store, "#chan")).unwrap(), 0);
-        assert_eq!(store.database().unwrap().len(), 32);
-    }
-
-    #[test]
-    fn refuses_a_newer_version() {
-        let db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", VERSION + 1).unwrap();
-        assert!(Store::prepare(db, |host| host.to_string()).is_err());
+    fn refuses_other_versions() {
+        for version in [VERSION - 1, VERSION + 1] {
+            let db = Connection::open_in_memory().unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            assert!(Store::prepare(db).is_err());
+        }
     }
 }

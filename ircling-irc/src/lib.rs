@@ -517,18 +517,6 @@ impl Client {
         self.events.insert(position, Event::Traffic(traffic));
     }
 
-    /// Follows traffic recorded in the past, without a connection, and returns what it affected.
-    pub fn replay(&mut self, direction: Direction, bytes: &[u8]) -> Affected {
-        let text = decode(bytes);
-        let affected = match direction {
-            Direction::In if text.is_empty() => Affected::default(),
-            Direction::In => self.handle(ServerMessage::parse(&text)),
-            Direction::Out => self.affected_by_sent(&text),
-        };
-        self.events.clear();
-        affected
-    }
-
     fn finish_connecting(&mut self) {
         let Connection::Connecting(receiver) = &self.connection else { return };
         let result = match receiver.try_recv() {

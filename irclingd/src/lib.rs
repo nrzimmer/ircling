@@ -98,7 +98,7 @@ impl Daemon {
         let log_path = data.join("log.db");
         let store = files::create_private(&log_path)
             .map_err(|e| e.to_string())
-            .and_then(|()| Store::open(&log_path, |host| config.network_of(host)).map_err(|e| e.to_string()))
+            .and_then(|()| Store::open(&log_path).map_err(|e| e.to_string()))
             .map_err(|e| format!("Failed to open {}: {e}", log_path.display()))?;
         let core = Core::new(config_path, config.max_lines, store, Disk::new(data, config.disk_warning)).map_err(|e| format!("Failed to read the log: {e}"))?;
 

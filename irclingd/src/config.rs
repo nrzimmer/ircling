@@ -145,12 +145,6 @@ impl Config {
         self.servers.iter().find(|server| server.name.eq_ignore_ascii_case(name))
     }
 
-    /// The network of an address, for what was recorded before networks had names.
-    pub fn network_of(&self, address: &str) -> String {
-        let server = self.servers.iter().find(|server| server.address.eq_ignore_ascii_case(address));
-        server.map_or(address, |server| &server.name).to_string()
-    }
-
     /// Adds a network or changes the one with this name. The login only stays for the same address.
     pub fn set_network(&mut self, network: Network) {
         let old = self.servers.iter().position(|server| server.name.eq_ignore_ascii_case(&network.name));
@@ -275,7 +269,6 @@ mod tests {
         assert!(config.server("Libera").unwrap().tls);
         assert_eq!((config.listen, config.max_lines), (default_listen(), 1000));
         assert!(!format!("{config:?}").contains("secret"));
-        assert_eq!(config.network_of("IRC.libera.chat"), "Libera");
 
         let mut network = config.servers[0].public();
         network.tls = true;

@@ -627,12 +627,21 @@ fn reports_all_the_traffic() {
     assert!(matches!(events.last(), Some(Event::Disconnected { .. })));
 }
 
+/// What a line affects, as when it is sent or received.
+fn affected_by(client: &mut Client, direction: Direction, line: &[u8]) -> Affected {
+    let text = decode(line);
+    match direction {
+        Direction::In => client.handle(ServerMessage::parse(&text)),
+        Direction::Out => client.affected_by_sent(&text),
+    }
+}
+
 #[test]
 fn tells_the_conversations_of_each_line() {
     let (mut client, _server) = joined();
     let chan = affected(&["#chan"], &[], &[]);
     for line in ["MODE #chan", "PART #chan,#other :bye", "TOPIC #chan :new"] {
-        assert_eq!(client.replay(Direction::Out, line.as_bytes()), chan, "{line}");
+        assert_eq!(affected_by(&mut client, Direction::Out, line.as_bytes()), chan, "{line}");
     }
     for (line, expected) in [
         (":a!u@h PRIVMSG #chan :hi", chan.clone()),
@@ -650,13 +659,13 @@ fn tells_the_conversations_of_each_line() {
         (":me!u@h PART #chan", chan.clone()),
         (":srv 332 me #chan :topic", affected(&[], &[], &[])),
     ] {
-        assert_eq!(client.replay(Direction::In, line.as_bytes()), expected, "{line}");
+        assert_eq!(affected_by(&mut client, Direction::In, line.as_bytes()), expected, "{line}");
     }
     for (line, expected) in [
         ("PRIVMSG #a,b :hi", affected(&["#a"], &["b"], &[])),
         ("PRIVMSG Q@CServe.quakenet.org :CHALLENGE", affected(&[], &[], &["Q"])),
         ("JOIN #new", affected(&[], &[], &[])),
     ] {
-        assert_eq!(client.replay(Direction::Out, line.as_bytes()), expected, "{line}");
+        assert_eq!(affected_by(&mut client, Direction::Out, line.as_bytes()), expected, "{line}");
     }
 }
