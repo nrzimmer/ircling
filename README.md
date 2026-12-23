@@ -1,27 +1,54 @@
 # IRCLing
 
-A simple IRC client written in Rust
+An IRC client that never leaves. A small daemon stays connected to the network day and night and keeps everything that
+was said. You open it from a terminal, a browser or a phone, see what happened while you were away, and close it without
+leaving the channels.
 
-`irclingd` is a daemon that stays connected to IRC and keeps the log. The interfaces connect to it, show what
-happened while they were closed, and can be closed without leaving the network.
+It does the work of a bouncer such as ZNC and of a client, in one program made for one person: you.
 
-- `ircling-irc`: the IRC client, as a library
-- `ircling-proto`: what the daemon and the interfaces say to each other, described in [PROTOCOL.md](PROTOCOL.md)
+```text
+                                  ┌── ircling-tui, in a terminal
+IRC network ── irclingd ── /ws ───┤
+                  │               └── ircling-web, in a browser or phone
+               log.db
+```
+
+- **Always there.** The daemon connects again when the connection drops, logs in and returns to the channels.
+- **The whole history.** Every line goes to an SQLite database and is never deleted. The interfaces load it as you
+  scroll, and don't lose messages in between.
+- **The same everywhere.** Use many interfaces at once: they share the conversations and what was already read.
+- **Made to be reached from the internet.** Each terminal has a token, each browser a session with a password, and any
+  of them can be revoked alone.
+- **Light.** The daemon is one program without other services, and the web interface is static files, without a build.
+
+What it doesn't do:
+
+- It is connected to one network at a time. `/connect` changes to another one.
+- It is for one person. Whoever enters sees everything and speaks as you.
+- Other IRC clients can't connect to it, since the interfaces use [a protocol of their own](PROTOCOL.md).
+- It has no notifications: the unread messages are counted in the list of conversations.
+- It doesn't transfer files (DCC).
+
+## The parts
+
 - `irclingd`: the daemon
 - `ircling-tui`: the terminal interface
 - `ircling-web`: the web interface, for computers and phones
+- `ircling-irc`: the IRC client, as a library
+- `ircling-proto`: what the daemon and the interfaces say to each other, described in [PROTOCOL.md](PROTOCOL.md)
 
-## Installing
+## Starting
+
+To use everything in the same computer, with [Rust](https://rustup.rs) installed:
 
 ```sh
 cargo install --path irclingd
 cargo install --path ircling-tui
-irclingd # the first time, in a terminal: asks for your nicks and creates ~/.config/ircling
+irclingd    # the first time asks for your nicks, and creates ~/.config/ircling
+ircling-tui # in another terminal
 ```
 
-The daemon tells in its output when it connects, loses the connection and tries again, enters and leaves channels, and
-when clients connect, leave or are lost. Messages, tokens and passwords are never in it. With systemd, see it with
-`journalctl --user -u irclingd -f`.
+There, `/connect irc.libera.chat +6697` connects to a network, and `/join #channel` enters a channel. F1 has the rest.
 
 To leave the daemon always running, stop it and use the systemd service:
 
@@ -32,9 +59,14 @@ systemctl --user enable --now irclingd
 loginctl enable-linger # on a server, to keep it running when you log out
 ```
 
-Or run it [in a container](#in-a-container).
+To have it on a server and use it from anywhere, see [in a container](#in-a-container), [who may
+enter](#who-may-enter) and [the web interface](#web-interface).
 
-Then open `ircling-tui`:
+The daemon tells in its output when it connects, loses the connection and tries again, enters and leaves channels, and
+when clients connect, leave or are lost. Messages, tokens and passwords are never in it. With systemd, see it with
+`journalctl --user -u irclingd -f`.
+
+## Terminal interface
 
 - `/connect <host> [+]<port>` adds a network and connects to it, with TLS if there is a `+`. The next times,
   `/connect <network>` is enough. When the connection drops, the daemon connects again and returns to the channels.
@@ -49,8 +81,8 @@ Then open `ircling-tui`:
 - Each conversation stays where you left it: at the end, or in the same line of the log.
 - Up and Down bring back what you typed before in the conversation, even after closing the interface. It is in
   `~/.local/state/ircling-tui/history.db`, without what may have a password.
-- Tab completes nicks, yours included, and channels that start with `#`. If there are several, it shows them, and the next Tabs go
-  through them, like zsh. Shift+Tab goes back, Enter accepts and Esc undoes it.
+- Tab completes nicks, yours included, and channels that start with `#`. If there are several, it shows them, and the
+  next Tabs go through them, like zsh. Shift+Tab goes back, Enter accepts and Esc undoes it.
 - `/log` shows every line as it was on the network, with the codes of the characters that can't be seen. Outside of it,
   the ones that change the order of the text are removed, and the invisible ones in names appear as `·`.
 - What can be clicked is underlined when the mouse is over it.
@@ -108,9 +140,9 @@ The terminal interface, in `~/.config/ircling-tui`. Everything is optional:
 - `days`: how much of the log to load when connecting
 - `page`: how many more lines to load when going back
 
-To use the daemon from another computer, do
-not open its port: put a proxy with TLS in front of it, and use `wss://` in `url`. With `ws://`, `ircling-tui` only
-connects to the same computer. In nginx, without the web interface and the limits that [ircling-web/nginx.conf](ircling-web/nginx.conf) has:
+To use the daemon from another computer, do not open its port: put a proxy with TLS in front of it, and use `wss://` in
+`url`. With `ws://`, `ircling-tui` only connects to the same computer. In nginx, without the web interface and the
+limits that [ircling-web/nginx.conf](ircling-web/nginx.conf) has:
 
 ```nginx
 location /ws {
@@ -125,8 +157,8 @@ location /ws {
 
 ## Who may enter
 
-**Any of these gives access to the whole log and to your IRC connection.** Each one can be taken away without changing the
-others:
+**Any of these gives access to the whole log and to your IRC connection.** Each one can be taken away without changing
+the others:
 
 ```sh
 irclingd access list              # who may enter, and when and from where it was last used
@@ -135,14 +167,15 @@ irclingd access password          # creates or changes the password of the web i
 irclingd access revoke notebook   # a name of the list. Who is using it is out in a few seconds
 ```
 
-- **Terminal interface**: one token for each computer, valid until it is revoked. The one in `~/.local/share/ircling/token`,
-  called `local`, is for the computer of the daemon. Use `irclingd access revoke local` to replace it.
+- **Terminal interface**: one token for each computer, valid until it is revoked. The one in
+  `~/.local/share/ircling/token`, called `local`, is for the computer of the daemon. Use `irclingd access revoke local`
+  to replace it.
 - **Web interface**: a password, which starts a session in that browser. In the list they have names such as `web-3`. A
   session ends with "Log out" in Help, when it is revoked, after 30 days without use, or 400 days after the login.
   Changing the password ends all of them.
 
-After 5 wrong passwords an address has to wait, from 1 minute to 1 hour. After 100 in an hour, from any address, nobody can
-log in until the hour ends, but who is already in stays. Tokens and sessions are kept only as hashes, in
+After 5 wrong passwords an address has to wait, from 1 minute to 1 hour. After 100 in an hour, from any address, nobody
+can log in until the hour ends, but who is already in stays. Tokens and sessions are kept only as hashes, in
 `~/.local/share/ircling/access.db`. Revoking doesn't erase the copy of the log that `ircling-tui` keeps in its computer.
 
 ## In a container
@@ -167,26 +200,27 @@ The commands about [who may enter](#who-may-enter) run inside it, as in `docker 
 To bring a log that you already have, stop the daemon and copy `~/.config/ircling` to `~/srv/ircling/config/` and the
 folder `~/.local/share/ircling` to `~/srv/ircling/data/`.
 
-Instead of `allowed_origins`, the variable `IRCLINGD_ORIGINS` can have the addresses of the web interface, separated by spaces.
+Instead of `allowed_origins`, the variable `IRCLINGD_ORIGINS` can have the addresses of the web interface, separated by
+spaces.
 
 ## Web interface
 
 It is only static files, without anything to build or install. In the server:
 
 1. Copy the content of `ircling-web/public` to a folder of nginx, such as `/var/www/ircling`.
-2. Use [ircling-web/nginx.conf](ircling-web/nginx.conf) as the example of the site. It serves the files and passes `/ws`, `/login`
-   and `/logout`, in the same folder, to the daemon. HTTPS is needed, since the password passes there.
+2. Use [ircling-web/nginx.conf](ircling-web/nginx.conf) as the example of the site. It serves the files and passes
+   `/ws`, `/login` and `/logout`, in the same folder, to the daemon. HTTPS is needed, since the password passes there.
 3. Put the address in `allowed_origins`, in `~/.config/ircling`, and restart the daemon.
 4. Create the password with `irclingd access password`.
 
 Then open it and log in. In a phone, "Add to home screen" makes it look like an
 app. F1 or Help has the keys and commands, which are the same ones of `ircling-tui`.
 
-To use it only in the same computer, create the password, put `http://localhost:8080` in `allowed_origins`, restart the daemon, and serve it
-with a container:
+To use it only in the same computer, create the password, put `http://localhost:8080` in `allowed_origins`, restart the
+daemon, and serve it with a container:
 
 ```sh
-podman run -d --rm --name ircling-web --network host --security-opt label=disable \
+docker run -d --rm --name ircling-web --network host --security-opt label=disable \
   -v "$PWD/ircling-web/public:/var/www/ircling:ro" \
   -v "$PWD/ircling-web/nginx.local.conf:/etc/nginx/conf.d/default.conf:ro" \
   docker.io/library/nginx:stable-alpine
@@ -228,10 +262,10 @@ your user can read.
 
 ## Log
 
-All the traffic with the servers goes to the SQLite database `~/.local/share/ircling/log.db`, including what is
-never shown, such as `PING` and malformed lines. Nothing is ever deleted, so the interfaces warn when the disk is getting
-full. If the log can't be written, up to 1000 lines wait in memory and the next ones are lost, which the interfaces
-also tell.
+All the traffic with the servers goes to the SQLite database `~/.local/share/ircling/log.db`, including what is never
+shown, such as `PING` and malformed lines. Nothing is ever deleted, so the interfaces warn when the disk is getting
+full. If the log can't be written, up to 1000 lines wait in memory and the next ones are lost, which the interfaces also
+tell.
 
 - `connections` has one row for each connection.
 - `lines` has one row for each line, received (`direction` is `in`) or sent (`out`), both as it was (`line`) and
