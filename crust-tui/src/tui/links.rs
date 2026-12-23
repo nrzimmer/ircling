@@ -138,9 +138,23 @@ pub fn word_at(text: &str, column: usize) -> Option<(&str, Range<usize>)> {
 /// terminal, which can open them by itself and has no other way to know the whole address of one that is broken
 /// in rows or cut.
 pub fn draw(out: &mut impl QueueableCommand, text: &str, width: usize, color: Color, marks: &[Mark], hovered: Option<&Range<usize>>) -> io::Result<()> {
+    draw_selected(out, text, width, color, marks, hovered, None)
+}
+
+/// The same, with the columns in `selected` in reverse colors.
+pub fn draw_selected(
+    out: &mut impl QueueableCommand,
+    text: &str,
+    width: usize,
+    color: Color,
+    marks: &[Mark],
+    hovered: Option<&Range<usize>>,
+    selected: Option<&Range<usize>>,
+) -> io::Result<()> {
     out.queue(SetForegroundColor(color))?;
     let mut link = None;
     let mut underlined = false;
+    let mut reversed = false;
     let mut part = String::new();
     let mut column = 0;
     for ch in fit(text, width).chars() {
@@ -149,7 +163,8 @@ pub fn draw(out: &mut impl QueueableCommand, text: &str, width: usize, color: Co
             _ => None,
         });
         let underlined_here = hovered.is_some_and(|columns| columns.contains(&column));
-        if link_here != link || underlined_here != underlined {
+        let reversed_here = selected.is_some_and(|columns| columns.contains(&column));
+        if link_here != link || underlined_here != underlined || reversed_here != reversed {
             out.queue(Print(std::mem::take(&mut part)))?;
         }
         if link_here != link {
@@ -160,6 +175,10 @@ pub fn draw(out: &mut impl QueueableCommand, text: &str, width: usize, color: Co
             underlined = underlined_here;
             out.queue(SetAttribute(if underlined { Attribute::Underlined } else { Attribute::NoUnderline }))?;
         }
+        if reversed_here != reversed {
+            reversed = reversed_here;
+            out.queue(SetAttribute(if reversed { Attribute::Reverse } else { Attribute::NoReverse }))?;
+        }
         part.push(ch);
         column += ch.width().unwrap_or(0);
     }
@@ -167,7 +186,7 @@ pub fn draw(out: &mut impl QueueableCommand, text: &str, width: usize, color: Co
     if link.is_some() {
         out.queue(Print(link_sequence(None)))?;
     }
-    // Also the underline
+    // Also the attributes
     out.queue(ResetColor)?;
     Ok(())
 }

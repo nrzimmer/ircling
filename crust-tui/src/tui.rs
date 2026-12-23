@@ -24,6 +24,7 @@ use std::io;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+mod clipboard;
 mod commands;
 mod completion;
 mod constants;
@@ -39,6 +40,8 @@ const MAX_AUTOMATIC: usize = 5000;
 const WHEEL_ROWS: usize = 3;
 /// The most time between the clicks of a double click
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// Time for each row that moves while selecting past the start or the end of the screen
+const SELECTION_SCROLL: Duration = Duration::from_millis(50);
 
 pub struct Window {
     buffer_list: BufferList,
@@ -69,6 +72,8 @@ pub struct Window {
     goal: Option<Goal>,
     /// The last nick clicked, to know when it is a double click
     clicked: Option<(Instant, String)>,
+    /// The last time that the selection moved the log
+    selection_scrolled: Instant,
     /// Where the mouse is, after it moved for the first time
     mouse_at: Option<(u16, u16)>,
     /// The mouse is over something to click
@@ -113,6 +118,7 @@ impl Window {
             raw: false,
             goal: None,
             clicked: None,
+            selection_scrolled: Instant::now(),
             mouse_at: None,
             is_clickable: false,
         };
@@ -176,6 +182,8 @@ impl Window {
             self.right_bar.size.set_height(self.nicks.size.height),
         );
 
+        // The rows are not the same
+        self.chat.clear_selection();
         self.chat.resize(
             self.chat.pos.set_x(self.topic.pos.x),
             (self.right_bar.pos.x.saturating_sub(self.chat.pos.x), self.right_bar.size.height).into(),
@@ -229,6 +237,7 @@ impl Window {
                 }
             }
 
+            self.scroll_selection();
             self.receive().map_err(cache_error)?;
             if self.model.changed {
                 self.model.changed = false;
@@ -294,6 +303,7 @@ impl Window {
     /// Returns whether to quit.
     fn key(&mut self, key: KeyEvent) -> rusqlite::Result<bool> {
         self.sync();
+        self.scrolled().clear_selection();
         match (key.code, self.completion.take()) {
             (KeyCode::Tab | KeyCode::BackTab, completion) => {
                 self.complete(completion, key.code == KeyCode::Tab);
@@ -425,6 +435,8 @@ impl Window {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.scrolled().press(mouse.column, mouse.row);
+                self.model.changed = true;
                 if let Some(i) = self.buffer_list.at(mouse.column, mouse.row) {
                     self.go_to(i)?;
                 }
@@ -435,6 +447,17 @@ impl Window {
                         self.model.query(nick, None);
                     }
                     (nick, _) => self.clicked = nick.map(|nick| (Instant::now(), nick)),
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.scrolled().select_to(mouse.column, mouse.row);
+                self.model.changed = true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(text) = self.scrolled().release() {
+                    // If the terminal can't be used, drawing will tell
+                    let _ = clipboard::copy(&mut self.out, &text);
+                    self.model.changed = true;
                 }
             }
             MouseEventKind::ScrollUp => {
@@ -450,6 +473,27 @@ impl Window {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Moves the log while something is being selected and the mouse is above or below it.
+    fn scroll_selection(&mut self) {
+        let Some((x, y)) = self.mouse_at.filter(|_| self.scrolled().is_pressed()) else {
+            return;
+        };
+        let (top, height) = (self.chat.pos.y, self.chat.size.height);
+        if (top..top + height).contains(&y) || self.selection_scrolled.elapsed() < SELECTION_SCROLL {
+            return;
+        }
+        self.selection_scrolled = Instant::now();
+        self.sync();
+        self.goal = None;
+        let chat = self.scrolled();
+        match y < top {
+            true => chat.scroll_up(1),
+            false => chat.scroll_down(1),
+        }
+        chat.select_to(x, y);
+        self.model.changed = true;
     }
 
     /// Shows what can be clicked under the mouse. Returns whether something has to be drawn.
@@ -619,6 +663,7 @@ impl Window {
             self.goal = None;
             self.completion = None;
             self.history.leave();
+            self.chat.clear_selection();
             self.chat.set_place(self.model.current().and_then(|chat| chat.place));
         }
         let chat = self.model.current();

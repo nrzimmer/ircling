@@ -55,7 +55,9 @@ Then open `crust-tui`:
 - A double click on a nick, in the log or in the list, opens a private conversation.
 - Shift+click opens a link in the browser. Most terminals do it by themselves, with the whole address even if it is
   broken in lines. The others need X and `xdg-open`.
-- To select text with the mouse, hold Shift.
+- Drag the mouse in the log to select text, which is copied when the button is released. A message broken in lines is
+  copied as one. The terminal does the copy (OSC 52), so it also works through SSH, but some don't allow it. With Shift,
+  most terminals do their own selection, of anything on the screen.
 
 ## Configuration
 

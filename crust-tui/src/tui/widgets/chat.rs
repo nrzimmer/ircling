@@ -2,22 +2,23 @@ use crate::model::{Chat as ChatModel, Entry};
 use crate::tui::constants::{MIN_BUFFER_LIST_WIDTH, MIN_NICK_LIST_WIDTH};
 use crate::tui::links::{self, find_urls, locate, word_at, Mark, Target};
 use crate::tui::position::{Point, Size};
-use crate::tui::text::{fit, fitting_indent, wrap};
+use crate::tui::text::{fit, fitting_indent, lost_spaces, wrap};
 use crate::tui::traits::Draw;
 use crate::{impl_dirty, impl_resize};
 use crossterm::cursor::MoveTo;
 use crossterm::style::Color;
 use crossterm::QueueableCommand;
-use crust_proto::raw::show_name;
+use crust_proto::raw::{reorders, show_name};
 use message::{local_time, ChatMessage};
 use std::io;
 use std::ops::Range;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub mod message;
 
-/// `12:34 `
-const TIME_WIDTH: usize = 6;
+/// `12:34:56 `
+const TIME_WIDTH: usize = 9;
+const TIME_FORMAT: &str = "%H:%M:%S ";
 
 /// A row of the screen, and where it comes from: a line, the position of a note after it, or 0 for the line
 /// itself, and the part of the wrapped text.
@@ -29,10 +30,22 @@ struct Row {
     marks: Vec<Mark>,
     /// Where a day starts
     is_day: bool,
+    /// If it continues the row before
+    joint: Option<Joint>,
+}
+
+/// What wrapping a text changed where it was broken.
+#[derive(Clone, Copy)]
+struct Joint {
+    lost_spaces: usize,
+    indent: usize,
 }
 
 /// The number of a line, the position of a note after it, and the part.
 pub type Key = (u64, usize, usize);
+
+/// A row and a column of it.
+type Cell = (Key, usize);
 
 /// Somewhere to go to, that may not be loaded yet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +74,10 @@ pub struct Chat {
     /// Rows of the screen and their columns under the mouse, if there is something to click. A link may have more
     /// than one.
     hovered: Vec<(usize, Range<usize>)>,
+    /// Where the button of the mouse was pressed, while it is
+    pressed: Option<Cell>,
+    /// Where the selection started and where it goes to, both included. The second may be before the first.
+    selection: Option<(Cell, Cell)>,
     /// Whether the rows have the start and the end of the log
     has_start: bool,
     has_end: bool,
@@ -75,6 +92,8 @@ impl Chat {
             rows: Vec::new(),
             anchor: None,
             hovered: Vec::new(),
+            pressed: None,
+            selection: None,
             has_start: true,
             has_end: true,
             dirty: true,
@@ -109,7 +128,7 @@ impl Chat {
                 if day.replace(time.date_naive()) != Some(time.date_naive()) {
                     self.add((line.seq, 0, 0), None, &ChatMessage::ChangeDay { date: time.date_naive() });
                 }
-                self.add((line.seq, 0, 1), Some(time.format("%H:%M ").to_string()), &message);
+                self.add((line.seq, 0, 1), Some(time.format(TIME_FORMAT).to_string()), &message);
             }
             let mut position = 0;
             while let Some((_, text)) = notes.next_if(|(after, _)| *after <= line.seq) {
@@ -135,7 +154,7 @@ impl Chat {
                 true => ChatMessage::Note { message },
                 false => ChatMessage::Info { message },
             };
-            self.add((entry.number, 0, 1), Some(time.format("%H:%M ").to_string()), &message);
+            self.add((entry.number, 0, 1), Some(time.format(TIME_FORMAT).to_string()), &message);
         }
     }
 
@@ -154,13 +173,16 @@ impl Chat {
             };
             let indent = if is_title { 0 } else { COLUMN };
             let width = self.size.width.max(1) as usize;
-            for (part, text) in texts.iter().flat_map(|text| wrap(text, width, indent)).enumerate() {
+            let mut part = 0;
+            for (text, joint) in texts.iter().flat_map(|text| wrap_with_joints(text, width, indent)) {
+                part += 1;
                 self.rows.push(Row {
-                    key: (i as u64, 0, part),
+                    key: (i as u64, 0, part - 1),
                     color: if is_title { Color::Yellow } else { Color::Reset },
                     text,
                     marks: Vec::new(),
                     is_day: false,
+                    joint,
                 });
             }
         }
@@ -172,7 +194,7 @@ impl Chat {
         let (color, text) = message.render();
         let text = format!("{}{text}", time.unwrap_or_else(|| " ".repeat(TIME_WIDTH)));
         let width = self.size.width.max(1) as usize;
-        let rows = wrap(&text, width, TIME_WIDTH);
+        let (rows, joints): (Vec<_>, Vec<_>) = wrap_with_joints(&text, width, TIME_WIDTH).into_iter().unzip();
 
         let mut parts = Vec::new();
         let mut start = TIME_WIDTH;
@@ -196,13 +218,14 @@ impl Chat {
             }
         }
 
-        for (i, (text, marks)) in rows.into_iter().zip(marks).enumerate() {
+        for (i, ((text, marks), joint)) in rows.into_iter().zip(marks).zip(joints).enumerate() {
             self.rows.push(Row {
                 key: (key.0, key.1, key.2 + i),
                 color,
                 text,
                 marks,
                 is_day: i == 0 && matches!(message, ChatMessage::ChangeDay { .. }),
+                joint,
             });
         }
     }
@@ -263,6 +286,88 @@ impl Chat {
         self.dirty |= self.hovered != hovered;
         self.hovered = hovered;
         !self.hovered.is_empty()
+    }
+
+    /// The button of the mouse was pressed here. Forgets what was selected.
+    pub fn press(&mut self, x: u16, y: u16) {
+        self.clear_selection();
+        self.pressed = self.at(x, y).map(|(row, column)| (row.key, column));
+    }
+
+    /// Whether the button was pressed in the log and not released yet.
+    pub fn is_pressed(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    /// Selects from where the button was pressed to this point of the screen, or the closest one.
+    pub fn select_to(&mut self, x: u16, y: u16) {
+        let Some(start) = self.pressed else { return };
+        let visible = self.visible();
+        let last = visible.len().saturating_sub(1);
+        let Some(row) = visible.get((y.saturating_sub(self.pos.y) as usize).min(last)) else {
+            return;
+        };
+        let column = x.saturating_sub(self.pos.x).min(self.size.width.saturating_sub(1));
+        let end = (row.key, column as usize);
+        // A click that didn't move selects nothing
+        if self.selection.is_some() || start != end {
+            self.dirty |= self.selection != Some((start, end));
+            self.selection = Some((start, end));
+        }
+    }
+
+    /// The button was released. Returns what was selected.
+    pub fn release(&mut self) -> Option<String> {
+        self.pressed.take()?;
+        Some(self.selected_text()).filter(|text| !text.is_empty())
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.pressed = None;
+        self.dirty |= self.selection.take().is_some();
+    }
+
+    /// The columns of a row that are selected.
+    fn selected_columns(&self, row: &Row) -> Option<Range<usize>> {
+        let (a, b) = self.selection?;
+        let (first, last) = (a.min(b), a.max(b));
+        if row.key < first.0 || row.key > last.0 {
+            return None;
+        }
+        let start = if row.key == first.0 { first.1 } else { 0 };
+        let end = if row.key == last.0 { last.1 + 1 } else { usize::MAX };
+        Some(start..end.min(row.text.width()))
+    }
+
+    /// As it was before being wrapped, with a line for each message.
+    fn selected_text(&self) -> String {
+        let mut result = String::new();
+        let mut is_first = true;
+        for row in &self.rows {
+            let Some(columns) = self.selected_columns(row) else { continue };
+            let mut skipped = 0;
+            if !std::mem::take(&mut is_first) {
+                match row.joint {
+                    Some(joint) => result.extend(std::iter::repeat_n(' ', joint.lost_spaces)),
+                    None => {
+                        result.truncate(result.trim_end_matches(' ').len());
+                        result.push('\n');
+                    }
+                }
+            }
+            if let Some(joint) = row.joint {
+                skipped = joint.indent;
+            }
+            let mut column = 0;
+            for ch in row.text.chars().filter(|ch| !ch.is_control() && !reorders(*ch)) {
+                if column >= skipped && columns.contains(&column) {
+                    result.push(ch);
+                }
+                column += ch.width().unwrap_or(0);
+            }
+        }
+        result.truncate(result.trim_end_matches(' ').len());
+        result
     }
 
     /// Number of rows up to the bottom of the screen.
@@ -381,6 +486,16 @@ impl Chat {
     }
 }
 
+/// The rows of a text, and how each one continues the one before.
+fn wrap_with_joints(text: &str, width: usize, indent: usize) -> Vec<(String, Option<Joint>)> {
+    let rows = wrap(text, width, indent);
+    let indent = fitting_indent(width, indent);
+    let lost = lost_spaces(text, &rows, indent);
+    let joint = |(i, lost_spaces)| (i > 0).then_some(Joint { lost_spaces, indent });
+    let joints: Vec<_> = lost.into_iter().enumerate().map(joint).collect();
+    rows.into_iter().zip(joints).collect()
+}
+
 impl Draw for Chat {
     fn draw(&mut self, out: &mut impl QueueableCommand) -> io::Result<()> {
         if self.dirty {
@@ -393,7 +508,8 @@ impl Draw for Chat {
                     None => (Color::Reset, "", Default::default()),
                 };
                 let hovered = self.hovered.iter().find(|(row, _)| *row == i as usize).map(|(_, columns)| columns);
-                links::draw(out, text, self.size.width as usize, color, marks, hovered)?;
+                let selected = visible.get(i as usize).and_then(|row| self.selected_columns(row));
+                links::draw_selected(out, text, self.size.width as usize, color, marks, hovered, selected.as_ref())?;
             }
         }
         Ok(())
@@ -503,24 +619,59 @@ mod tests {
         let text = ":b!u@h PRIVMSG #c :a: see https://example.org/a/long/address/here";
         model.lines.push(Line::new(2, 0, Direction::In, true, None, text.as_bytes()));
         chat.set(Some(&model), false);
-        // Day, message 1, and in the third one: `00:00 <b> a: see `
+        // Day, message 1, and in the third one: `00:00:00 <b> a: see `
         let is_nick = |word: &str| word == "a";
         let nick = |x, y| chat.nick_at(x, y, is_nick);
-        assert_eq!((nick(17, 2), nick(16, 2), nick(19, 2)), (Some("a"), None, None));
-        assert_eq!((nick(17, 3), nick(20, 3), nick(23, 3)), (Some("b"), Some("a"), None));
+        assert_eq!((nick(20, 2), nick(19, 2), nick(22, 2)), (Some("a"), None, None));
+        assert_eq!((nick(20, 3), nick(23, 3), nick(26, 3)), (Some("b"), Some("a"), None));
         let url = Some("https://example.org/a/long/address/here");
         let rows: Vec<_> = (1..11).filter(|y| chat.url_at(20, *y) == url).collect();
         assert_eq!(rows, [4, 5], "{:?}", chat.rows.iter().map(|row| &row.text).collect::<Vec<_>>());
         assert!(chat.hover(20, 5, "", is_nick));
         let hovered: Vec<_> = chat.hovered.iter().map(|(row, _)| *row).collect();
         assert_eq!(hovered, [3, 4]);
-        assert!(chat.hover(17, 3, "", is_nick));
-        assert_eq!(chat.hovered, [(2, 7..8)]);
-        assert!(!chat.hover(17, 3, "B", is_nick) && chat.hovered.is_empty());
+        assert!(chat.hover(20, 3, "", is_nick));
+        assert_eq!(chat.hovered, [(2, 10..11)]);
+        assert!(!chat.hover(20, 3, "B", is_nick) && chat.hovered.is_empty());
         assert_eq!(
             (chat.url_at(9, 4), chat.url_at(15, 4), chat.url_at(40, 4), chat.url_at(20, 0)),
             (None, None, None, None)
         );
+    }
+
+    #[test]
+    fn selects() {
+        let mut chat = Chat::new(60, 13);
+        chat.resize((10, 1).into(), (30, 10).into());
+        let mut model = model(1, 1);
+        let text = ":b!u@h PRIVMSG #c :one two three four https://example.org/a/long/address/here 漢字 end";
+        model.lines.push(Line::new(2, 0, Direction::In, true, None, text.as_bytes()));
+        chat.set(Some(&model), false);
+        let mut select = |from: (u16, u16), to: (u16, u16)| {
+            chat.press(from.0, from.1);
+            chat.select_to(to.0, to.1);
+            chat.release()
+        };
+        // Day, message 1, and the third one in many rows
+        assert_eq!(select((23, 2), (29, 2)).as_deref(), Some("message"));
+        assert_eq!(select((29, 2), (23, 2)).as_deref(), Some("message"));
+        assert_eq!(select((23, 2), (23, 2)), None);
+        // To the end, from a point out of the log and below what there is. Without the breaks of the rows.
+        let all = select((23, 2), (200, 200)).unwrap();
+        let (first, second) = all.split_once('\n').unwrap();
+        assert_eq!(first, "message 1");
+        assert_eq!(&second[TIME_WIDTH..], "<b> one two three four https://example.org/a/long/address/here 漢字 end");
+        // The button was pressed out of the log
+        assert_eq!(select((5, 2), (29, 2)), None);
+
+        // It stays in the same text when lines arrive
+        chat.press(23, 2);
+        chat.select_to(29, 2);
+        model.lines.push(Line::new(3, 0, Direction::In, true, None, b":b!u@h PRIVMSG #c :new"));
+        chat.set(Some(&model), false);
+        assert_eq!(chat.release().as_deref(), Some("message"));
+        chat.clear_selection();
+        assert_eq!((chat.selected_text(), chat.is_pressed()), (String::new(), false));
     }
 
     #[test]

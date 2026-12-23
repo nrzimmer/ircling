@@ -358,7 +358,8 @@ const KEYS: &[(&str, &str)] = &[
     ("Left, Right", "Move in the text. With Ctrl, by words"),
     ("Home, End", "Start and end of the text"),
     ("Ctrl+Delete", "Delete the next word"),
-    ("Shift+mouse", "Select text, in most terminals"),
+    ("Drag", "Select text of the log, and copy it when the button is released"),
+    ("Shift+drag", "Select anything on the screen, in most terminals"),
     ("Ctrl+C", "Close the interface, like /quit"),
 ];
 

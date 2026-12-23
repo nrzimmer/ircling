@@ -58,6 +58,22 @@ pub fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
     lines
 }
 
+/// How many spaces were lost in the margin before each of the rows of a text that was wrapped.
+pub fn lost_spaces(text: &str, rows: &[String], indent: usize) -> Vec<usize> {
+    let mut original = text.chars();
+    let count = |(i, row): (usize, &String)| {
+        let mut lost = 0;
+        for (j, ch) in row.chars().skip(if i == 0 { 0 } else { indent }).enumerate() {
+            let skipped = original.by_ref().take_while(|other| *other != ch).count();
+            if j == 0 {
+                lost = skipped;
+            }
+        }
+        lost
+    };
+    rows.iter().enumerate().map(count).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +94,11 @@ mod tests {
         assert_eq!(wrap("漢字漢字", 5, 0), ["漢字", "漢字"]);
         assert_eq!(wrap("a  b", 10, 0), ["a  b"]);
         assert_eq!(wrap("", 10, 0), [""]);
+        let lost = |text: &str, width, indent| lost_spaces(text, &wrap(text, width, indent), indent);
+        assert_eq!(lost("one two three", 7, 0), [0, 1]);
+        assert_eq!(lost("one two   three", 7, 2), [0, 3]);
+        assert_eq!(lost("one two three", 8, 2), [0, 0]);
+        assert_eq!(lost("abcdefgh", 3, 0), [0, 0, 0]);
         for width in 1..12 {
             for line in wrap("some words, a verylongword and 漢字", width.max(2), 3) {
                 assert!(line.width() <= width.max(2), "{line:?} in {width}");
