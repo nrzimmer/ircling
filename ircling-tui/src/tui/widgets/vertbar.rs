@@ -42,6 +42,9 @@ impl Draw for VertBar {
     fn draw(&mut self, out: &mut impl QueueableCommand) -> io::Result<()> {
         if self.dirty {
             self.dirty = false;
+            if self.size.width == 0 {
+                return Ok(());
+            }
             for i in 0..self.size.height {
                 out.queue(MoveTo(self.pos.x, self.pos.y + i))?;
                 out.queue(Print(self.ch.with(Color::Blue)))?;

@@ -4,7 +4,7 @@ use crate::model::{Model, SYSTEM};
 use crate::tui::colors::nick_color;
 use crate::tui::commands::{CmdErr, CmdOk};
 use crate::tui::completion::Completion;
-use crate::tui::constants::{MIN_CHAT_WIDTH, MIN_HEIGHT};
+use crate::tui::constants::{MIN_CHAT_WIDTH, MIN_HEIGHT, MIN_NICK_LIST_WIDTH};
 use crate::tui::traits::{Dirty, Draw, Resize};
 use crate::tui::widgets::bufferlist::{BufferList, Item};
 use crate::tui::widgets::chat::message::local_time;
@@ -129,7 +129,7 @@ impl Window {
     }
 
     fn can_draw(&self) -> bool {
-        let needed_width = self.buffer_list.size.width + self.nicks.size.width + MIN_CHAT_WIDTH + 2; // 2 - vertical bars
+        let needed_width = self.buffer_list.size.width + self.nicks.size.width + MIN_CHAT_WIDTH + self.left_bar.size.width + self.right_bar.size.width;
         self.width >= needed_width && self.height >= MIN_HEIGHT
     }
 
@@ -159,10 +159,25 @@ impl Window {
         self.out.flush()
     }
 
-    /// Calculates the position of everything. Each size is limited, since the terminal may be tiny.
     fn resize(&mut self, width: u16, height: u16) {
         self.width = width;
         self.height = height;
+        self.arrange();
+        let _ = self.out.queue(Clear(ClearType::All));
+        self.model.changed = true;
+    }
+
+    /// Only channels have a list of nicks.
+    fn has_nicks(&self) -> bool {
+        self.model.current().is_some_and(|chat| chat.info.kind == Kind::Channel)
+    }
+
+    /// Calculates the position of everything. Each size is limited, since the terminal may be tiny.
+    fn arrange(&mut self) {
+        let (width, height) = (self.width, self.height);
+        let log_height = height.saturating_sub(3); // topic + status + prompt
+                                                   // Without the list, it and its bar take no space
+        let (nicks_width, bar_width) = if self.has_nicks() { (MIN_NICK_LIST_WIDTH, 1) } else { (0, 0) };
 
         self.buffer_list.resize(self.buffer_list.pos, self.buffer_list.size.set_height(height));
 
@@ -174,21 +189,19 @@ impl Window {
             self.topic.size.set_width(width.saturating_sub(self.left_bar.pos.x + 1)),
         );
 
-        self.nicks.resize(
-            self.nicks.pos.set_x(width.saturating_sub(self.nicks.size.width)),
-            self.nicks.size.set_height(height.saturating_sub(3)), // topic + status + prompt
-        );
+        self.nicks
+            .resize(self.nicks.pos.set_x(width.saturating_sub(nicks_width)), (nicks_width, log_height).into());
 
         self.right_bar.resize(
-            self.right_bar.pos.set_x(self.nicks.pos.x.saturating_sub(1)),
-            self.right_bar.size.set_height(self.nicks.size.height),
+            self.right_bar.pos.set_x(self.nicks.pos.x.saturating_sub(bar_width)),
+            (bar_width, log_height).into(),
         );
 
         // The rows are not the same
         self.chat.clear_selection();
         self.chat.resize(
             self.chat.pos.set_x(self.topic.pos.x),
-            (self.right_bar.pos.x.saturating_sub(self.chat.pos.x), self.right_bar.size.height).into(),
+            (self.right_bar.pos.x.saturating_sub(self.chat.pos.x), log_height).into(),
         );
 
         if self.help.is_some() {
@@ -205,9 +218,7 @@ impl Window {
             self.prompt.size.set_width(self.status.size.width),
         );
 
-        let _ = self.out.queue(Clear(ClearType::All));
         set_all_dirty!(self);
-        self.model.changed = true;
     }
 
     pub fn run(&mut self) -> Result<(), String> {
@@ -667,6 +678,9 @@ impl Window {
             self.history.leave();
             self.chat.clear_selection();
             self.chat.set_place(self.model.current().and_then(|chat| chat.place));
+        }
+        if self.has_nicks() != (self.nicks.size.width > 0) {
+            self.arrange();
         }
         let chat = self.model.current();
         match self.model.current {
