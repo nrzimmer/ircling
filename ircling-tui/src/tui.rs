@@ -1,6 +1,7 @@
 use crate::history::{self, History};
 use crate::link::{Incoming, Link, Outgoing};
 use crate::model::{Model, SYSTEM};
+use crate::tui::colors::nick_color;
 use crate::tui::commands::{CmdErr, CmdOk};
 use crate::tui::completion::Completion;
 use crate::tui::constants::{MIN_CHAT_WIDTH, MIN_HEIGHT};
@@ -25,6 +26,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 mod clipboard;
+mod colors;
 mod commands;
 mod completion;
 mod constants;
@@ -696,7 +698,7 @@ impl Window {
         members.sort_by_key(|(nick, symbol)| (rank(symbol), nick.to_lowercase()));
         let nicks = members
             .into_iter()
-            .map(|(nick, symbol)| (Color::Cyan, format!("{}{nick}", symbol.unwrap_or(' '))));
+            .map(|(nick, symbol)| (nick_color(nick), format!("{}{nick}", symbol.unwrap_or(' '))));
         self.nicks.set(nicks.collect());
 
         let topic = chat.filter(|_| self.help.is_none()).map(|chat| match chat.info.topic.as_str() {

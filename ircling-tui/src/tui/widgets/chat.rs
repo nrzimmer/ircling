@@ -1,4 +1,5 @@
 use crate::model::{Chat as ChatModel, Entry};
+use crate::tui::colors::nick_color;
 use crate::tui::constants::{MIN_BUFFER_LIST_WIDTH, MIN_NICK_LIST_WIDTH};
 use crate::tui::links::{self, find_urls, locate, word_at, Mark, Target};
 use crate::tui::position::{Point, Size};
@@ -198,23 +199,29 @@ impl Chat {
 
         let mut parts = Vec::new();
         let mut start = TIME_WIDTH;
+        // Only of who is talking, so that the rest is not distracting
+        let is_speech = matches!(message, ChatMessage::FromUser { .. } | ChatMessage::Action { .. } | ChatMessage::Notice { .. });
         for nick in message.nicks() {
             let shown = show_name(nick);
             if let Some(i) = text[start..].find(&shown) {
-                parts.push((start + i..start + i + shown.len(), Target::Nick(nick.into())));
+                parts.push((
+                    start + i..start + i + shown.len(),
+                    Target::Nick(nick.into()),
+                    is_speech.then(|| nick_color(nick)),
+                ));
                 start += i + shown.len();
             }
         }
         for (i, part) in find_urls(&text).into_iter().enumerate() {
             let id = format!("{}-{}-{}-{i}", key.0, key.1, key.2);
             let url = text[part.clone()].into();
-            parts.push((part, Target::Url { id, url }));
+            parts.push((part, Target::Url { id, url }, None));
         }
         let mut marks = vec![Vec::new(); rows.len()];
-        for (part, target) in parts {
+        for (part, target, color) in parts {
             for (row, columns) in locate(&text, &rows, fitting_indent(width, TIME_WIDTH), &part) {
                 let target = target.clone();
-                marks[row].push(Mark { columns, target });
+                marks[row].push(Mark { columns, target, color });
             }
         }
 
@@ -637,6 +644,19 @@ mod tests {
             (chat.url_at(9, 4), chat.url_at(15, 4), chat.url_at(40, 4), chat.url_at(20, 0)),
             (None, None, None, None)
         );
+    }
+
+    #[test]
+    fn colors_who_is_talking() {
+        let mut chat = Chat::new(80, 13);
+        let mut model = model(1, 1);
+        for (seq, text) in [(2, ":b!u@h PRIVMSG #c :\x01ACTION waves\x01"), (3, ":a!u@h JOIN #c")] {
+            model.lines.push(Line::new(seq, 0, Direction::In, true, None, text.as_bytes()));
+        }
+        chat.set(Some(&model), false);
+        let colors: Vec<_> = chat.rows[1..].iter().map(|row| row.marks[0].color).collect();
+        assert_eq!(colors, [Some(nick_color("a")), Some(nick_color("b")), None]);
+        assert_ne!(colors[0], colors[1]);
     }
 
     #[test]

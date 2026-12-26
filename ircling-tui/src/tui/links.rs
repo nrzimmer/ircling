@@ -28,6 +28,8 @@ pub enum Target {
 pub struct Mark {
     pub columns: Range<usize>,
     pub target: Target,
+    /// If it is not the one of the rest of the text
+    pub color: Option<Color>,
 }
 
 /// The addresses in a text, in bytes.
@@ -152,6 +154,7 @@ pub fn draw_selected(
     selected: Option<&Range<usize>>,
 ) -> io::Result<()> {
     out.queue(SetForegroundColor(color))?;
+    let mut color_now = color;
     let mut link = None;
     let mut underlined = false;
     let mut reversed = false;
@@ -162,10 +165,18 @@ pub fn draw_selected(
             Target::Url { id, url } if mark.columns.contains(&column) => Some((id, url)),
             _ => None,
         });
+        let color_here = marks
+            .iter()
+            .find_map(|mark| mark.color.filter(|_| mark.columns.contains(&column)))
+            .unwrap_or(color);
         let underlined_here = hovered.is_some_and(|columns| columns.contains(&column));
         let reversed_here = selected.is_some_and(|columns| columns.contains(&column));
-        if link_here != link || underlined_here != underlined || reversed_here != reversed {
+        if color_here != color_now || link_here != link || underlined_here != underlined || reversed_here != reversed {
             out.queue(Print(std::mem::take(&mut part)))?;
+        }
+        if color_here != color_now {
+            color_now = color_here;
+            out.queue(SetForegroundColor(color_now))?;
         }
         if link_here != link {
             link = link_here;
@@ -246,6 +257,7 @@ pub fn mark_urls(text: &str, id: &str) -> Vec<Mark> {
                 id: format!("{id}-{i}"),
                 url: text[part].into(),
             },
+            color: None,
         }
     };
     find_urls(text).into_iter().enumerate().map(mark).collect()
@@ -316,5 +328,18 @@ mod tests {
         assert!(out.contains(";http://b/%C3%A9\x1b\\http:\x1b]8;;"), "{out:?}");
         let out = drawn("ab 漢 c", 8, Some(3..5));
         assert!(out.contains("ab \x1b[4m漢\x1b[24m c "), "{out:?}");
+    }
+
+    #[test]
+    fn draws_colors() {
+        let mark = Mark {
+            columns: 1..2,
+            target: Target::Nick("a".into()),
+            color: Some(Color::AnsiValue(99)),
+        };
+        let mut out = Vec::new();
+        draw(&mut out, "<a> b", 5, Color::Reset, &[mark], None).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("<\x1b[38;5;99ma\x1b[39m> b"), "{out:?}");
     }
 }
