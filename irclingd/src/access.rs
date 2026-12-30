@@ -15,6 +15,8 @@ use aws_lc_rs::{constant_time, digest, rand};
 use ircling_proto::files;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::login::group;
+
 /// The name of the token in the file, for the programs of the same user in this computer.
 pub const LOCAL: &str = "local";
 const WEB: &str = "web-";
@@ -155,6 +157,18 @@ impl Access {
             Ok(None) => false,
             Err(_) => true,
         }
+    }
+
+    /// Whether the last use of some token or session, not long ago, was from this address.
+    pub fn is_known(&self, address: IpAddr, now: i64) -> Result<bool, String> {
+        let db = self.db();
+        let read = || {
+            let mut query = db.prepare("SELECT address FROM access WHERE used_at > ? AND address IS NOT NULL")?;
+            let rows = query.query_map([now - SESSION_LIFE], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        };
+        let known = read().map_err(|e: rusqlite::Error| e.to_string())?;
+        Ok(known.iter().filter_map(|known| known.parse().ok()).any(|known| group(known) == group(address)))
     }
 
     /// Creates a token for a program and returns it. It can't be seen again.
@@ -357,6 +371,8 @@ mod tests {
         assert_eq!(pass.name(), "one");
         assert!(access.check_session(&one, HOME, 5).unwrap().is_none());
         assert_eq!(access.list(5).unwrap()[0].used_at, Some(5));
+        let other = IpAddr::from([192, 0, 2, 1]);
+        assert!(access.is_known(HOME, 6).unwrap() && !access.is_known(other, 6).unwrap() && !access.is_known(HOME, 31 * DAY).unwrap());
         // Tokens don't expire
         assert!(access.check_token(&two, HOME, 1000 * DAY).unwrap().is_some());
 

@@ -233,8 +233,8 @@ To log in with a browser or a phone, open the address of the [web interface](#we
   <img src="docs/screenshots/mobile-login.png" width="21%" alt="The login in a phone">
 </p>
 
-After 5 wrong passwords an address has to wait, from 1 minute to 1 hour. After 100 in an hour, from any address, nobody
-can log in until the hour ends, but who is already in stays. Tokens and sessions are kept only as hashes, in
+After 5 wrong passwords an address has to wait, from 1 minute to 1 hour. After 100 in an hour, from any address, only
+the addresses that someone entered from in the last 30 days can log in until the hour ends. Who is already in stays. Tokens and sessions are kept only as hashes, in
 `~/.local/share/ircling/access.db`. Revoking doesn't erase the copy of the log that `ircling-tui` keeps in its computer.
 
 ## In a container

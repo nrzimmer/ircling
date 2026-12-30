@@ -27,7 +27,8 @@ const MIN_WAIT: Duration = Duration::from_secs(60);
 const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 /// Failures are forgotten after this long.
 const MEMORY: Duration = Duration::from_secs(60 * 60);
-/// Wrong passwords from all the addresses together, in `MEMORY`. It also limits how many addresses are remembered.
+/// Wrong passwords from all the addresses together, in `MEMORY`. After them, only addresses that someone entered from
+/// can try. It also limits how many of the others are remembered.
 const MAX_FAILURES: u32 = 100;
 
 /// The wrong passwords of the last hour.
@@ -44,11 +45,14 @@ struct Failures {
 }
 
 impl Attempts {
-    /// How long this address has to wait before trying.
-    fn wait(&mut self, address: IpAddr, now: Instant) -> Option<Duration> {
+    /// How long this address has to wait before trying. The failures of others don't matter to one that `is_known`.
+    fn wait(&mut self, address: IpAddr, is_known: bool, now: Instant) -> Option<Duration> {
         self.addresses.retain(|_, failures| now - failures.last < MEMORY);
         self.all = self.all.filter(|(since, _)| now - *since < MEMORY);
-        let for_all = self.all.filter(|(_, count)| *count >= MAX_FAILURES).map(|(since, _)| MEMORY - (now - since));
+        let for_all = self
+            .all
+            .filter(|(_, count)| !is_known && *count >= MAX_FAILURES)
+            .map(|(since, _)| MEMORY - (now - since));
         let for_one = self
             .addresses
             .get(&group(address))
@@ -73,7 +77,7 @@ impl Attempts {
 }
 
 /// Who has an IPv6 address usually has all the ones that start with the same 64 bits.
-fn group(address: IpAddr) -> IpAddr {
+pub fn group(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
         address => address,
@@ -92,7 +96,7 @@ pub async fn log_in(State(shared): State<Arc<Shared>>, ConnectInfo(peer): Connec
         return answer(StatusCode::FORBIDDEN, "This page is not in the allowed_origins of the daemon");
     };
     // Also limits how many wait for their turn below
-    let Ok(_place) = shared.strangers.try_acquire() else {
+    let Some(_place) = shared.strangers.enter(peer.address) else {
         return answer(StatusCode::SERVICE_UNAVAILABLE, "Too many connections. Try again later");
     };
     let body = timeout(BODY_TIMEOUT, to_bytes(body, MAX_BODY)).await;
@@ -102,7 +106,8 @@ pub async fn log_in(State(shared): State<Arc<Shared>>, ConnectInfo(peer): Connec
 
     // One at a time: each one uses a good amount of memory, and the limit has to see the one before
     let mut attempts = shared.attempts.lock().await;
-    if let Some(wait) = attempts.wait(peer.address, Instant::now()) {
+    let is_known = shared.access.is_known(peer.address, now()).unwrap_or(false);
+    if let Some(wait) = attempts.wait(peer.address, is_known, Instant::now()) {
         let seconds = wait.as_secs() + 1;
         let message = format!("Too many wrong passwords. Try again in {} min", seconds.div_ceil(60));
         let mut response = answer(StatusCode::TOO_MANY_REQUESTS, &message);
@@ -226,23 +231,29 @@ mod tests {
         let ip = |text: &str| text.parse::<IpAddr>().unwrap();
         let (one, other) = (ip("2001:db8::1"), ip("192.0.2.1"));
         for _ in 0..FREE_FAILURES {
-            assert_eq!(attempts.wait(one, start), None);
+            assert_eq!(attempts.wait(one, false, start), None);
             attempts.failed(one, start);
         }
-        assert_eq!(attempts.wait(one, start), Some(MIN_WAIT));
-        assert_eq!(attempts.wait(ip("2001:db8::ffff"), start), Some(MIN_WAIT));
-        assert_eq!((attempts.wait(other, start), attempts.wait(one, after(60))), (None, None));
+        assert_eq!(attempts.wait(one, false, start), Some(MIN_WAIT));
+        assert_eq!(attempts.wait(ip("2001:db8::ffff"), false, start), Some(MIN_WAIT));
+        assert_eq!((attempts.wait(other, false, start), attempts.wait(one, false, after(60))), (None, None));
         attempts.failed(one, after(60));
-        assert_eq!(attempts.wait(one, after(61)), Some(Duration::from_secs(119)));
+        assert_eq!(attempts.wait(one, false, after(61)), Some(Duration::from_secs(119)));
         attempts.succeeded(one);
-        assert_eq!(attempts.wait(one, after(61)), None);
+        assert_eq!(attempts.wait(one, false, after(61)), None);
 
         // Many addresses together
         for i in 0..MAX_FAILURES {
             attempts.failed(IpAddr::from([10, 0, 0, i as u8]), after(62));
         }
-        assert!(attempts.wait(other, after(63)).is_some());
-        assert_eq!(attempts.wait(other, after(62 + 3600)), None);
+        assert!(attempts.wait(other, false, after(63)).is_some());
+        // Except for one that is known, which still has its own limit
+        assert_eq!(attempts.wait(other, true, after(63)), None);
+        for _ in 0..FREE_FAILURES {
+            attempts.failed(other, after(63));
+        }
+        assert_eq!(attempts.wait(other, true, after(63)), Some(MIN_WAIT));
+        assert_eq!(attempts.wait(other, false, after(63 + 3600)), None);
         assert!(attempts.addresses.is_empty());
     }
 

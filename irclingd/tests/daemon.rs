@@ -789,21 +789,25 @@ fn limits_who_did_not_say_hello() {
     assert!(start.elapsed() < Duration::from_secs(5));
 
     let (mut friend, _) = Client::connect(&daemon);
-    let url = format!("ws://{}/ws", daemon.address);
-    let mut strangers = Vec::new();
-    let refusal = loop {
-        match tungstenite::connect(&url) {
-            Ok((socket, _)) => strangers.push(socket),
-            Err(e) => break e,
-        }
-        assert!(strangers.len() <= 32);
+    let connect = |address: &str| {
+        let mut request = format!("ws://{}/ws", daemon.address).into_client_request().unwrap();
+        request.headers_mut().insert("X-Forwarded-For", address.parse().unwrap());
+        tungstenite::connect(request).map(|(socket, _)| socket)
     };
-    assert!(matches!(refusal, tungstenite::Error::Http(response) if response.status() == 503));
+    let is_refused = |address: &str| matches!(connect(address), Err(tungstenite::Error::Http(response)) if response.status() == 503);
+    // Each address has little room, and so do the ones of the same IPv6 network
+    let mut strangers: Vec<_> = (1..=4).map(|i| connect(&format!("2001:db8::{i}")).unwrap()).collect();
+    assert!(is_refused("2001:db8::5"));
+    for i in 0..28 {
+        strangers.push(connect(&format!("192.0.2.{}", i / 4)).unwrap());
+    }
+    // And there is a limit for all of them
+    assert!(is_refused("192.0.2.200"));
     // Who already said it is not affected, and there is room again when the others leave
     assert_eq!(friend.request(Command::MarkRead { conversation: 999, seq: 1 }).err(), Some(ErrorCode::NotFound));
     drop(strangers);
     let start = Instant::now();
-    while tungstenite::connect(&url).is_err() {
+    while connect("2001:db8::5").is_err() {
         assert!(start.elapsed() < TIMEOUT);
         thread::sleep(Duration::from_millis(20));
     }

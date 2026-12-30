@@ -1,9 +1,10 @@
 //! Where clients connect: the WebSocket, and the login of the page.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, PoisonError};
 use std::time::Duration;
 
 use axum::extract::ws::{Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade};
@@ -14,18 +15,20 @@ use axum::routing::{get, post};
 use axum::Router;
 use ircling_proto::{lasted, Command, ErrorCode, Message, Request, VERSION};
 use tokio::sync::mpsc::Receiver;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Mutex;
 use tokio::time::{interval, timeout, Instant};
 
 use crate::access::{Access, Pass};
 use crate::core::Input;
-use crate::login::{self, Attempts};
+use crate::login::{self, group, Attempts};
 use crate::report::say;
 
 /// The largest request. IRC lines are small, but a pasted text becomes many of them.
 const MAX_REQUEST: usize = 64 * 1024;
 /// Connections that did not say who they are yet. Anyone can open them, so they can't be many.
-pub const MAX_STRANGERS: usize = 32;
+const MAX_STRANGERS: usize = 32;
+/// The ones of each address, so that one can't take all the room.
+const MAX_STRANGERS_OF_ADDRESS: usize = 4;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Without an answer to the pings for this long, the client is gone.
@@ -45,7 +48,46 @@ pub struct Shared {
     /// Clients connected now
     pub connected: AtomicUsize,
     /// Room for the connections that did not say hello yet
-    pub strangers: Arc<Semaphore>,
+    pub strangers: Arc<Strangers>,
+}
+
+/// How many connections did not say hello yet, by address.
+#[derive(Default)]
+pub struct Strangers(std::sync::Mutex<HashMap<IpAddr, usize>>);
+
+/// The room that a connection takes, until this is dropped.
+pub struct Place {
+    strangers: Arc<Strangers>,
+    address: IpAddr,
+}
+
+impl Strangers {
+    /// `None` if there is no room, for this address or for anyone.
+    pub fn enter(self: &Arc<Self>, address: IpAddr) -> Option<Place> {
+        let address = group(address);
+        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.get(&address).copied().unwrap_or(0);
+        if count >= MAX_STRANGERS_OF_ADDRESS || counts.values().sum::<usize>() >= MAX_STRANGERS {
+            return None;
+        }
+        counts.insert(address, count + 1);
+        Some(Place {
+            strangers: self.clone(),
+            address,
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut counts = self.strangers.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.address);
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -118,7 +160,7 @@ async fn upgrade(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectIn
         Some(origin) => Credential::Session(login::session(&headers, origin).map(String::from)),
         None => Credential::Token,
     };
-    let Ok(place) = shared.strangers.clone().try_acquire_owned() else {
+    let Some(place) = shared.strangers.enter(peer.address) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // The frame too: its size is reserved as soon as its header arrives, and the default is 16 MiB
@@ -128,7 +170,7 @@ async fn upgrade(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectIn
         .on_upgrade(move |socket| serve(socket, shared, peer, credential, place))
 }
 
-async fn serve(mut socket: WebSocket, shared: Arc<Shared>, peer: Peer, credential: Credential, place: OwnedSemaphorePermit) {
+async fn serve(mut socket: WebSocket, shared: Arc<Shared>, peer: Peer, credential: Credential, place: Place) {
     let greeting = greet(&mut socket, &shared.access, credential, peer.address).await;
     drop(place);
     let (id, pass) = match greeting {

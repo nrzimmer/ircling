@@ -10,7 +10,7 @@ use std::time::Duration;
 use ircling_proto::files;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::sync::{oneshot, Mutex, Semaphore};
+use tokio::sync::{oneshot, Mutex};
 
 use crate::access::Access;
 use crate::config::Config;
@@ -119,7 +119,7 @@ impl Daemon {
             core: sender.clone(),
             sessions: AtomicU64::new(1),
             connected: AtomicUsize::new(0),
-            strangers: Arc::new(Semaphore::new(server::MAX_STRANGERS)),
+            strangers: Arc::default(),
         };
         let router = server::router(Arc::new(shared));
         runtime.spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
