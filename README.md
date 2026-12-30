@@ -91,6 +91,8 @@ when clients connect, leave or are lost. Messages, tokens and passwords are neve
   `/connect <network>` is enough. When the connection drops, the daemon connects again and returns to the channels.
 - F1 opens the help, with all the keys and commands.
 - `/join <channel>`, `/query <nick>`, and `/quit` to close only the interface.
+- `/close` takes the conversation out of the list, and `/closebelow` also the ones below it, except the channels you are
+  in. Nothing is erased.
 - To change the conversation, click on it, or use Alt+1 to Alt+9 (the numbers in the list), Alt+Up and Alt+Down, or
   Ctrl+P and Ctrl+N. Alt+A goes to the next one with unread messages.
 - Alt+0 shows the log of the interface since it was opened: its connection to the daemon, and the parts of the log that

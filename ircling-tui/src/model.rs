@@ -962,6 +962,38 @@ impl Model {
         }
     }
 
+    /// Takes a conversation and the ones below it out of the list, except the channels we are in.
+    pub fn close_below(&mut self, id: u64) -> Result<()> {
+        if !self.connected {
+            self.note("Not connected to the daemon".to_string());
+            return Ok(());
+        }
+        let list: Vec<(u64, bool)> = self
+            .list()
+            .iter()
+            .map(|chat| (chat.info.id, chat.info.joined))
+            .filter(|(id, _)| *id != SYSTEM)
+            .collect();
+        let Some(start) = list.iter().position(|(other, _)| *other == id) else {
+            return Ok(());
+        };
+        let closed: Vec<u64> = list[start..].iter().filter(|(_, joined)| !joined).map(|(id, _)| *id).collect();
+        if closed.is_empty() {
+            self.note("There is nothing to close from here down".to_string());
+            return Ok(());
+        }
+        for conversation in &closed {
+            self.act(Command::Close { conversation: *conversation });
+        }
+        if !self.current.is_some_and(|id| closed.contains(&id)) {
+            return Ok(());
+        }
+        // The closest one that stays, first above
+        let above = start.checked_sub(1).map(|i| list[i].0);
+        let next = above.or_else(|| list.iter().map(|(id, _)| *id).find(|id| !closed.contains(id)));
+        self.show(next.unwrap_or(SYSTEM))
+    }
+
     /// Opens a private conversation and shows it, saying something if there is a text.
     pub fn query(&mut self, nick: String, text: Option<String>) {
         self.request(Command::Query { nick }, Purpose::Query { text });

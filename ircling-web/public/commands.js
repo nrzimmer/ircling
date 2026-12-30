@@ -85,6 +85,12 @@ export const COMMANDS = [
     run: (state) => state.close(conversation(state, ["server", "channel", "private"])),
   },
   {
+    names: ["closebelow"],
+    usage: "/closebelow",
+    description: "Take this conversation and the ones below it out of the list, except the channels you are in",
+    run: (state) => state.closeBelow(conversation(state, ["server", "channel", "private"])),
+  },
+  {
     names: ["me"],
     usage: "/me <action>",
     description: "Say what you are doing",

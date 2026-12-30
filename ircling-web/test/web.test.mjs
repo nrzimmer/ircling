@@ -185,6 +185,36 @@ test("commands", async () => {
   assert.equal(state.current.notes.at(-1).text, "Not in this conversation");
 });
 
+test("closes from a conversation down", async () => {
+  const { state, requests, next } = setup();
+  const person = (id, name) => info(id, { kind: "private", name, joined: false });
+  state.currentId = 5;
+  state.greeted(hello([info(1, { kind: "server", name: "Net", joined: false }), info(2), info(3, { joined: false }), person(4, "a"), person(5, "b"), person(6, "c")]));
+  await next("log", { lines: [], end: true });
+  run(state, {}, "/closebelow");
+  assert.equal(state.currentId, 4);
+  await next("log", { lines: [], end: true });
+  for (const id of [5, 6]) {
+    assert.equal((await next("close", { type: "ok" })).conversation, id);
+    state.event({ type: "conversation", conversation: { ...state.chats.get(id).info, open: false } });
+  }
+  assert.equal(requests.length, 0);
+  // The channels we are in stay, even the one where this is asked
+  state.show(2);
+  await next("log", { lines: [], end: true });
+  run(state, {}, "/closebelow");
+  assert.equal(state.currentId, 2);
+  for (const id of [3, 4]) {
+    assert.equal((await next("close", { type: "ok" })).conversation, id);
+    state.event({ type: "conversation", conversation: { ...state.chats.get(id).info, open: false } });
+  }
+  await run(state, {}, "/closebelow");
+  assert.deepEqual([requests.length, state.current.notes.length], [0, 1]);
+  state.show(SYSTEM);
+  await run(state, {}, "/closebelow");
+  assert.equal(requests.length, 0);
+});
+
 test("the log of the page", async () => {
   const { state, requests, next, add } = setup(true);
   const last = () => state.system.lines.at(-1);

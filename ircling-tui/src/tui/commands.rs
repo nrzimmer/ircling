@@ -102,6 +102,12 @@ const COMMANDS: &[Command] = &[
         run: close,
     },
     Command {
+        names: &["closebelow"],
+        description: "Take this conversation and the ones below it out of the list, except the channels you are in",
+        signature: "/closebelow",
+        run: close_below,
+    },
+    Command {
         names: &["me"],
         description: "Say what you are doing",
         signature: "/me <action>",
@@ -302,6 +308,12 @@ fn query(model: &mut Model, argument: &str) -> CommandResult {
 fn close(model: &mut Model, _: &str) -> CommandResult {
     let conversation = model.current().map(|chat| chat.info.id).filter(|id| *id != SYSTEM).ok_or(WrongConversation)?;
     model.close(conversation)?;
+    Ok(Ran)
+}
+
+fn close_below(model: &mut Model, _: &str) -> CommandResult {
+    let conversation = model.current().map(|chat| chat.info.id).filter(|id| *id != SYSTEM).ok_or(WrongConversation)?;
+    model.close_below(conversation)?;
     Ok(Ran)
 }
 

@@ -385,6 +385,22 @@ export class State {
     return this.act({ type: "close", conversation: id });
   }
 
+  /** Takes a conversation and the ones below it out of the list, except the channels we are in. */
+  closeBelow(id) {
+    if (!this.connected) return this.note("Not connected to the daemon");
+    const list = this.list().filter((chat) => chat !== this.system);
+    const start = list.findIndex((chat) => chat.info.id === id);
+    if (start < 0) return;
+    const closed = list.slice(start).filter((chat) => !chat.info.joined);
+    if (closed.length === 0) return this.note("There is nothing to close from here down");
+    if (closed.includes(this.current)) {
+      // The closest one that stays, first above
+      const next = list[start - 1] ?? list.find((chat) => !closed.includes(chat)) ?? this.system;
+      this.show(next.info.id);
+    }
+    return Promise.all(closed.map((chat) => this.act({ type: "close", conversation: chat.info.id })));
+  }
+
   /** Leaves a channel if we are in it, and takes it out of the list. */
   async leave(id) {
     if (!this.chats.get(id)?.info.joined) return this.close(id);

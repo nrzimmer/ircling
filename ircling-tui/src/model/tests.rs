@@ -263,6 +263,30 @@ fn follows_the_conversation() {
 }
 
 #[test]
+fn closes_from_a_conversation_down() {
+    let setup = Setup::new(1000);
+    let mut tui = setup.tui(50);
+    tui.settle();
+    for nick in ["a", "b", "c"] {
+        tui.model.query(nick.into(), None);
+        tui.until(|model| model.current().is_some_and(|chat| chat.info.name == nick));
+    }
+    let names = |model: &Model| model.list().iter().map(|chat| chat.info.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&tui.model), ["Net", "#chan", "a", "b", "c", "System"]);
+    tui.show("b");
+    let id = tui.model.current.unwrap();
+    tui.model.close_below(id).unwrap();
+    tui.until(|model| names(model) == ["Net", "#chan", "a", "System"]);
+    assert_eq!(tui.model.current().unwrap().info.name, "a");
+    // The channels we are in stay
+    tui.show("#chan");
+    let id = tui.model.current.unwrap();
+    tui.model.close_below(id).unwrap();
+    tui.until(|model| names(model) == ["Net", "#chan", "System"]);
+    assert_eq!(tui.model.current, Some(id));
+}
+
+#[test]
 fn only_downloads_what_is_missing() {
     let mut setup = Setup::new(1000);
     setup.say(0..600);
