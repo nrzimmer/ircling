@@ -13,6 +13,25 @@ IRC network ── irclingd ── /ws ───┤
                log.db
 ```
 
+In the terminal:
+
+![The terminal interface, with the conversations, a channel and its members](docs/screenshots/tui.png)
+
+In the browser:
+
+![The web interface in a computer](docs/screenshots/web.png)
+
+In a phone:
+
+<p>
+  <img src="docs/screenshots/mobile.png" width="24%" alt="A channel in a phone">
+  <img src="docs/screenshots/mobile-chats.png" width="24%" alt="The list of conversations in a phone">
+  <img src="docs/screenshots/mobile-members.png" width="24%" alt="The members of a channel in a phone">
+  <img src="docs/screenshots/mobile-private.png" width="24%" alt="A private conversation in a phone, with the light theme">
+</p>
+
+The network, the people and the messages of the images are made up.
+
 - **Always there.** The daemon connects again when the connection drops, logs in and returns to the channels.
 - **The whole history.** Every line goes to an SQLite database and is never deleted. The interfaces load it as you
   scroll, and don't lose messages in between.
@@ -92,6 +111,27 @@ when clients connect, leave or are lost. Messages, tokens and passwords are neve
 - Drag the mouse in the log to select text, which is copied when the button is released. A message broken in lines is
   copied as one. The terminal does the copy (OSC 52), so it also works through SSH, but some don't allow it. With Shift,
   most terminals do their own selection, of anything on the screen.
+
+<details>
+<summary>More images of the terminal interface</summary>
+
+Tab completes nicks and channels:
+
+![Completion of a nick, with the choices above the text](docs/screenshots/tui-complete.png)
+
+F1 has the keys and commands:
+
+![The help of the terminal interface](docs/screenshots/tui-help.png)
+
+`/log` shows the lines as they were on the network:
+
+![The lines as they were on the network](docs/screenshots/tui-raw.png)
+
+Alt+0 shows the connection to the daemon:
+
+![The log of the connection to the daemon](docs/screenshots/tui-connection.png)
+
+</details>
 
 ## Configuration
 
@@ -174,6 +214,25 @@ irclingd access revoke notebook   # a name of the list. Who is using it is out i
   session ends with "Log out" in Help, when it is revoked, after 30 days without use, or 400 days after the login.
   Changing the password ends all of them.
 
+![Creating the password and a token, and listing who may enter](docs/screenshots/access.png)
+
+To log in with `ircling-tui` from another computer, after `irclingd access add notebook`, create `~/.config/ircling-tui`
+there with the address of the daemon and the token. There is nothing to type when it opens:
+
+```json
+{
+  "url": "wss://irc.example.org/ws",
+  "token": "the token that irclingd access add showed"
+}
+```
+
+To log in with a browser or a phone, open the address of the [web interface](#web-interface) and type the password:
+
+<p>
+  <img src="docs/screenshots/web-login.png" width="72%" alt="The login in a computer">
+  <img src="docs/screenshots/mobile-login.png" width="21%" alt="The login in a phone">
+</p>
+
 After 5 wrong passwords an address has to wait, from 1 minute to 1 hour. After 100 in an hour, from any address, nobody
 can log in until the hour ends, but who is already in stays. Tokens and sessions are kept only as hashes, in
 `~/.local/share/ircling/access.db`. Revoking doesn't erase the copy of the log that `ircling-tui` keeps in its computer.
@@ -213,8 +272,36 @@ It is only static files, without anything to build or install. In the server:
 3. Put the address in `allowed_origins`, in `~/.config/ircling`, and restart the daemon.
 4. Create the password with `irclingd access password`.
 
-Then open it and log in. In a phone, "Add to home screen" makes it look like an
-app. F1 or Help has the keys and commands, which are the same ones of `ircling-tui`.
+Then open it and [log in](#who-may-enter). F1 or Help has the keys and commands, which are mostly the same ones of
+`ircling-tui`. The theme, dark or light, is the one of the system.
+
+In a phone, it can be installed to open like an app, without the bars of the browser:
+
+- **Android**, in Chrome: the menu, then "Add to home screen" or "Install app"
+- **iPhone and iPad**, in Safari: Share, then "Add to Home Screen"
+
+It needs the network to open, and has no notifications.
+
+<details>
+<summary>More images of the web interface</summary>
+
+The light theme:
+
+![The web interface with the light theme](docs/screenshots/web-light.png)
+
+"+ New" joins a channel or opens a private conversation:
+
+![The dialog of a new conversation](docs/screenshots/web-new.png)
+
+F1 or Help has the keys and commands:
+
+![The help of the web interface](docs/screenshots/web-help.png)
+
+`/log` shows the lines as they were on the network:
+
+![The lines as they were on the network](docs/screenshots/web-raw.png)
+
+</details>
 
 To use it only in the same computer, create the password, put `http://localhost:8080` in `allowed_origins`, restart the
 daemon, and serve it with a container:
