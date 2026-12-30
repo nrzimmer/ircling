@@ -3,7 +3,7 @@
 import { COMMANDS, run } from "./commands.js";
 import { Connection } from "./connection.js";
 import { Lines, element, fillText } from "./lines.js";
-import { State } from "./state.js";
+import { State, SYSTEM } from "./state.js";
 import { showName, stripFormatting } from "./text.js";
 
 const CURRENT = "ircling-current";
@@ -13,6 +13,7 @@ const KEYS = [
   ["Up, Down", "What you sent before"],
   ["Alt+Up, Alt+Down", "Previous and next conversation"],
   ["Alt+A", "Next conversation with unread messages"],
+  ["Alt+0", "Log of the page and its connection to the daemon"],
   ["Page Up, Page Down", "Move in the log"],
   ["Click on a nick", "Address it. In the list of members, open a private conversation"],
   ["F1", "Open this help"],
@@ -32,23 +33,24 @@ const sent = [];
 let sentPosition = 0;
 
 const connection = new Connection(new URL("ws", location.href).href.replace(/^http/, "ws"), {
+  connecting: () => state.connecting(connection.url),
   greeted(hello) {
     offline = "";
     wasGreeted = true;
     state.greeted(hello);
   },
   event: (event) => state.event(event),
-  lost() {
+  lost(reason, retry) {
     offline = "No connection to the daemon. Trying again...";
     // The browser doesn't tell why, and this is the likely reason the first time
     if (!wasGreeted) offline += ` Is it running, with "${location.origin}" in its allowed_origins?`;
-    state.lost();
+    state.lost(reason, retry);
   },
   refused(code, message) {
     // The session was revoked or expired. Loading again takes the log out of the memory
-    if (wasGreeted) location.reload();
-    // Not being logged in is not a problem to tell
-    else askPassword(code === "unauthorized" ? "" : message);
+    if (wasGreeted) return location.reload();
+    state.record(`The daemon didn't let this page in: ${message}`, true);
+    askPassword(code === "unauthorized" ? "" : message);
   },
 });
 
@@ -95,12 +97,13 @@ function draw() {
   const chat = state.current;
   if (chat && chat.info.id !== drawnId) {
     // Each conversation has its own unfinished text
-    const old = state.chats.get(drawnId);
+    const old = state.chat(drawnId);
     if (old) old.draft = input.value;
     if (old || !input.value) input.value = chat.draft;
     fitInput();
     drawnId = chat.info.id;
-    localStorage.setItem(CURRENT, drawnId);
+    // The log of the page starts empty, so it is not the one to open the next time
+    if (drawnId !== SYSTEM) localStorage.setItem(CURRENT, drawnId);
   }
   drawStatus(chat);
   drawChats();
@@ -134,7 +137,7 @@ function drawStatus(chat) {
     }
   } else if (chat?.info.kind === "channel" && !chat.info.joined) text = "You are not in this channel";
   if (warning && !offline) text = `⚠ ${stripFormatting(warning)}${text ? ` | ${text}` : ""}`;
-  if (raw) text += `${text ? " | " : ""}Showing the lines as they were. /log goes back`;
+  if (raw && chat !== state.system) text += `${text ? " | " : ""}Showing the lines as they were. /log goes back`;
   if ($("status").textContent !== text) $("status").textContent = text;
 
   $("name").textContent = showName(chat?.info.name ?? "");
@@ -145,7 +148,7 @@ function drawStatus(chat) {
     fillText($("topic"), topic);
   }
   $("nick").textContent = showName(nick ?? "");
-  $("leave").hidden = !chat;
+  $("leave").hidden = !chat || chat === state.system;
 }
 
 let chatsShown = "";
@@ -271,7 +274,7 @@ addEventListener("keydown", (event) => {
     PageUp: () => $("log").scrollBy(0, -page),
     PageDown: () => $("log").scrollBy(0, page),
   };
-  const altKeys = { ArrowUp: () => step(-1), ArrowDown: () => step(1), a: goToUnread };
+  const altKeys = { ArrowUp: () => step(-1), ArrowDown: () => step(1), a: goToUnread, 0: () => goTo(SYSTEM) };
   const action = altKey ? altKeys[key] : !ctrlKey && !metaKey && keys[key];
   if (!action) return;
   event.preventDefault();

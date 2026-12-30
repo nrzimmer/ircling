@@ -171,6 +171,7 @@ h2:focus-visible {
 #chats .server .name {
   font-weight: 600;
 }
+#chats .system .name,
 #chats .away {
   color: var(--muted);
 }
@@ -298,6 +299,16 @@ header {
   color: var(--good);
 }
 #lines :is(.kick, .note) .text {
+  color: var(--bad);
+}
+#lines .system {
+  grid-template-columns: 3.2rem minmax(0, 1fr);
+}
+#lines .system .text {
+  grid-column: 2;
+  color: var(--muted);
+}
+#lines .problem .text {
   color: var(--bad);
 }
 #lines .raw .text {

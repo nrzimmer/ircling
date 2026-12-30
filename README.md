@@ -282,6 +282,9 @@ In a phone, it can be installed to open like an app, without the bars of the bro
 
 It needs the network to open, and has no notifications.
 
+"System", at the end of the list of conversations or with Alt+0, shows the log of the page since it was opened: when it
+connected to the daemon or lost the connection, why, and the parts of the log that it asked for.
+
 <details>
 <summary>More images of the web interface</summary>
 
@@ -296,6 +299,13 @@ The light theme:
 F1 or Help has the keys and commands:
 
 ![The help of the web interface](docs/screenshots/web-help.png)
+
+"System" shows the connection to the daemon:
+
+<p>
+  <img src="docs/screenshots/web-system.png" width="72%" alt="The log of the page in a computer">
+  <img src="docs/screenshots/mobile-system.png" width="21%" alt="The log of the page in a phone">
+</p>
 
 `/log` shows the lines as they were on the network:
 

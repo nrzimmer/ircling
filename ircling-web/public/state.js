@@ -1,7 +1,13 @@
 // What the page knows about the daemon. It neither draws nor touches the network by itself.
 
+import { lasted, showDate, showName } from "./text.js";
+
 /** Lines to load each time. */
 const PAGE = 200;
+/** The id of the log of the page itself, in the place of a conversation. The ones of the daemon start at 1. */
+export const SYSTEM = 0;
+/** The most entries in it */
+const MAX_LOG = 1000;
 /** Before all the lines there may be. */
 const END = Number.MAX_SAFE_INTEGER;
 
@@ -34,6 +40,7 @@ class Chat {
 }
 
 const isMessage = (line) => line.direction === "in" && line.command === "PRIVMSG";
+const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const same = (a, b) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 
 export class State {
@@ -51,6 +58,10 @@ export class State {
     this.networks = [];
     this.chats = new Map();
     this.currentId = null;
+    /** What happened with the connection to the daemon since the page was opened */
+    this.system = new Chat({ id: SYSTEM, network: "", kind: "system", name: "System", open: true, joined: false, topic: "", last: 0, read: 0, unread: 0 });
+    this.system.loaded = this.system.complete = true;
+    this.onlineSince = null;
     /** A channel to show as soon as we are in it */
     this.awaited = null;
     /** Channels to take out of the list as soon as we leave them */
@@ -58,27 +69,51 @@ export class State {
   }
 
   get current() {
-    return this.chats.get(this.currentId);
+    return this.chat(this.currentId);
   }
 
-  /** Conversations in the order of the list. */
+  /** A conversation, or the log of the page. */
+  chat(id) {
+    return id === SYSTEM ? this.system : this.chats.get(id);
+  }
+
+  /** Conversations in the order of the list. The last one is the log of the page. */
   list() {
     const order = { server: 0, channel: 1, private: 2 };
     const compare = (a, b) =>
       a.info.network.localeCompare(b.info.network, undefined, { sensitivity: "base" }) ||
       order[a.info.kind] - order[b.info.kind] ||
       a.info.name.localeCompare(b.info.name, undefined, { sensitivity: "base" });
-    return [...this.chats.values()].filter((chat) => chat.info.open || chat.info.id === this.currentId).sort(compare);
+    const chats = [...this.chats.values()].filter((chat) => chat.info.open || chat.info.id === this.currentId);
+    return [...chats.sort(compare), this.system];
+  }
+
+  /** Writes in the log of the page. */
+  record(text, isProblem = false) {
+    const { lines } = this.system;
+    lines.push({ seq: this.system.last + 1, at: Date.now(), text, isProblem });
+    if (lines.length > MAX_LOG) lines.shift();
+    this.changed();
   }
 
   /** Shows a message in the current conversation. */
   note(text) {
     const chat = this.current;
+    if (chat === this.system) return this.record(text, true);
     if (chat) chat.notes.push({ after: chat.last, text });
     this.changed();
   }
 
-  lost() {
+  connecting(url) {
+    this.system.info.topic = `Connection to the daemon at ${url}`;
+    this.record(`Connecting to the daemon at ${url}`);
+  }
+
+  /** `retry` is the time until trying again, in milliseconds. */
+  lost(reason, retry) {
+    const what = this.onlineSince === null ? "Failed to connect to the daemon" : `Lost the connection to the daemon after ${lasted(Date.now() - this.onlineSince)}`;
+    this.record(`${what}: ${reason}. Trying again in ${lasted(retry)}`, true);
+    this.onlineSince = null;
     this.connected = false;
     this.closing.clear();
     this.changed();
@@ -86,7 +121,14 @@ export class State {
 
   greeted(hello) {
     this.connected = true;
-    if (hello.database !== this.database) this.chats.clear();
+    this.onlineSince = Date.now();
+    this.record(`Connected to the daemon. ${plural(hello.conversations.length, "conversation")} in the log`);
+    if (hello.database !== this.database) {
+      if (this.database !== null) this.record("The log of the daemon was replaced or had other logs imported. Loading it again");
+      this.chats.clear();
+    }
+    const { warning } = hello.status;
+    if (warning && warning !== this.status.warning) this.record(warning, true);
     this.database = hello.database;
     this.status = hello.status;
     this.networks = hello.networks;
@@ -106,20 +148,22 @@ export class State {
     hello.members.forEach((members) => this.#updateMembers(members));
     if (!this.current) {
       const list = this.list();
-      this.currentId = (list.find((chat) => chat.info.kind !== "server") ?? list[0])?.info.id ?? null;
+      const first = list.find((chat) => chat.info.kind !== "server" && chat !== this.system) ?? list[0];
+      // Without any conversation, the first one that comes is shown
+      this.currentId = first === this.system ? null : first.info.id;
     }
-    if (this.current) this.#sync(this.current);
+    if (this.current && this.current !== this.system) this.#sync(this.current);
     this.changed();
   }
 
   show(id) {
-    if (!this.chats.has(id)) return;
+    if (!this.chat(id)) return;
     if (id !== this.currentId) {
       const old = this.current;
       if (old) {
         old.marker = null;
         // What was loaded by going back is not needed anymore
-        if (old.lines.length > PAGE) {
+        if (old !== this.system && old.lines.length > PAGE) {
           old.lines = old.lines.slice(-PAGE);
           old.complete = false;
         }
@@ -130,15 +174,32 @@ export class State {
     this.changed();
   }
 
+  /** Writes in the log of the page what came of the one of a conversation. */
+  #recordLines(chat, lines, since) {
+    if (lines.length === 0) return;
+    const dates = `${showDate(lines[0].at)} to ${showDate(lines.at(-1).at)}`;
+    this.record(`Received ${plural(lines.length, "line")} of ${showName(chat.info.name)}, ${dates}, in ${Date.now() - since} ms`);
+  }
+
+  /** A request of the page itself failed. */
+  #failed(error) {
+    // Losing the connection is already in the log
+    if (error.code === "lost") return;
+    if (this.current !== this.system) this.record(`The daemon refused a request: ${error.message}`, true);
+    this.note(error.message);
+  }
+
   /** Gets the end of the log, or what is missing in it. */
   async #sync(chat) {
     if (chat.syncing || !this.connected) return;
     chat.syncing = true;
     const conversation = chat.info.id;
     const { last } = chat;
+    const since = Date.now();
     try {
       const range = last ? { after: last } : { before: END };
       const log = await this.request({ type: "log", conversation, range, limit: last ? null : PAGE });
+      this.#recordLines(chat, log.lines, since);
       if (last && (log.lines.length === 0 || log.lines[0].seq === last + 1)) {
         chat.lines.push(...log.lines);
       } else {
@@ -148,7 +209,7 @@ export class State {
       }
       chat.loaded = true;
     } catch (error) {
-      if (error.code !== "lost") this.note(error.message);
+      this.#failed(error);
     }
     chat.syncing = false;
     this.changed();
@@ -161,15 +222,17 @@ export class State {
     chat.loadingOlder = true;
     this.changed();
     const before = chat.lines[0].seq;
+    const since = Date.now();
     try {
       const log = await this.request({ type: "log", conversation: chat.info.id, range: { before }, limit: PAGE });
+      this.#recordLines(chat, log.lines, since);
       // It may have been forgotten or cut meanwhile
       if (chat.lines[0]?.seq === before) {
         chat.lines = [...log.lines, ...chat.lines];
         chat.complete = log.end || log.lines.length === 0;
       }
     } catch (error) {
-      if (error.code !== "lost") this.note(error.message);
+      this.#failed(error);
     }
     chat.loadingOlder = false;
     this.changed();
@@ -178,7 +241,7 @@ export class State {
   /** The user is seeing the end of the current conversation. */
   seen() {
     const chat = this.current;
-    if (!chat?.loaded || !this.connected || chat.info.read >= chat.last) return;
+    if (!chat?.loaded || chat === this.system || !this.connected || chat.info.read >= chat.last) return;
     chat.info.read = chat.last;
     chat.info.unread = 0;
     this.request({ type: "mark_read", conversation: chat.info.id, seq: chat.last }).catch(() => {});
@@ -250,7 +313,10 @@ export class State {
     if (fresh.length === 0) return;
     // The numbers tell if something was lost
     if (fresh[0].seq === chat.last + 1) chat.lines.push(...fresh);
-    else this.#sync(chat);
+    else {
+      this.record(`The lines ${chat.last + 1} to ${fresh[0].seq - 1} of ${showName(info.name)} didn't arrive. Asking for them`, true);
+      this.#sync(chat);
+    }
   }
 
   /** Something was read, here or in another client. */
@@ -273,7 +339,8 @@ export class State {
     try {
       return await this.request(request);
     } catch (error) {
-      this.note(error.message);
+      if (error.code === "lost") this.note(error.message);
+      else this.#failed(error);
       return null;
     }
   }
@@ -285,7 +352,7 @@ export class State {
       chat.marker = null;
     } catch (error) {
       if (error.code === "lost") this.note(`${error.message}. This may not have been sent: ${text}`);
-      else this.note(error.message);
+      else this.#failed(error);
     }
   }
 

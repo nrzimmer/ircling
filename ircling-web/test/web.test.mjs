@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { run } from "../public/commands.js";
-import { State } from "../public/state.js";
-import { describe, findLinks, mentions, parseFormatting, showCodes, showName, stripFormatting } from "../public/text.js";
+import { State, SYSTEM } from "../public/state.js";
+import { describe, findLinks, lasted, mentions, parseFormatting, showCodes, showName, stripFormatting } from "../public/text.js";
 
 const line = (seq, params = ["#c", `m${seq}`], more = {}) => ({
   seq, at: seq, direction: "in", complete: true, text: "text", nick: "a", command: "PRIVMSG", params, ...more,
@@ -183,4 +183,35 @@ test("commands", async () => {
   assert.equal((await next("close", { type: "ok" })).conversation, 2);
   await say("to nobody");
   assert.equal(state.current.notes.at(-1).text, "Not in this conversation");
+});
+
+test("the log of the page", async () => {
+  const { state, requests, next, add } = setup(true);
+  const last = () => state.system.lines.at(-1);
+  state.connecting("ws://x/ws");
+  assert.deepEqual([state.current, state.list()], [undefined, [state.system]]);
+  state.lost("no answer in 20 s", 2000);
+  assert.deepEqual([last().text, last().isProblem], ["Failed to connect to the daemon: no answer in 20 s. Trying again in 2 s", true]);
+  // It is never the one chosen by itself
+  state.greeted(hello([info(3, { kind: "server", name: "Net" })]));
+  assert.equal(state.currentId, 3);
+  assert.equal(last().text, "Connected to the daemon. 1 conversation in the log");
+  await next("log", { lines: lines(1, 2), end: true });
+  assert.match(last().text, /^Received 2 lines of Net, .+ to .+, in \d+ ms$/);
+  add(3, [line(5)]);
+  assert.match(last().text, /^The lines 3 to 4 of Net didn't arrive/);
+  await next("log", { lines: lines(3, 5), end: false });
+  // Nothing about it is asked to the daemon, and it stays when the connection comes back
+  state.show(SYSTEM);
+  state.seen();
+  state.older();
+  state.lost("closed", 1000);
+  assert.match(last().text, /^Lost the connection to the daemon after 0 s: closed/);
+  state.greeted(hello([info(3)]));
+  assert.deepEqual([state.currentId, requests.length], [SYSTEM, 0]);
+  await run(state, {}, "hi");
+  assert.equal(last().text, "Not in this conversation");
+  for (let i = 0; i < 1100; i++) state.record("x");
+  assert.equal(state.system.lines.length, 1000);
+  assert.deepEqual([0, 59, 300, 3661, 90061, 86400].map((s) => lasted(s * 1000)), ["0 s", "59 s", "5 min", "1 h 1 min", "1 d 1 h", "1 d"]);
 });

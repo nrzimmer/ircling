@@ -135,7 +135,7 @@ export class Lines {
   }
 
   #makeLine(line, kind, raw, nick) {
-    const shown = raw ? { type: "raw", text: `${line.direction === "in" ? "<<<" : ">>>"} ${showCodes(line.text)}` } : describe(line, kind);
+    const shown = kind === "system" ? { type: line.isProblem ? "system problem" : "system", text: line.text } : raw ? { type: "raw", text: `${line.direction === "in" ? "<<<" : ">>>"} ${showCodes(line.text)}` } : describe(line, kind);
     if (!shown) return null;
     const item = element("li", shown.type);
     const date = new Date(line.at);

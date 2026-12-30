@@ -23,7 +23,7 @@ export class Connection {
   /** Should be connected, or trying to */
   #active = false;
 
-  /** `on` has the functions greeted(hello), event(event), lost() and refused(code, message). */
+  /** `on` has the functions connecting(), greeted(hello), event(event), lost(reason, retry) and refused(code, message). */
   constructor(url, on) {
     this.url = url;
     this.on = on;
@@ -64,6 +64,7 @@ export class Connection {
   }
 
   #open() {
+    this.on.connecting();
     const socket = new WebSocket(this.url);
     this.#socket = socket;
     socket.onopen = async () => {
@@ -77,21 +78,21 @@ export class Connection {
           this.stop();
           this.on.refused(error.code, error.message);
         } else if (error.code !== "lost") {
-          this.#fell(socket);
+          this.#fell(socket, error.message);
         }
       }
     };
     socket.onmessage = ({ data }) => {
       if (socket === this.#socket) this.#receive(JSON.parse(data));
     };
-    socket.onclose = () => this.#fell(socket);
+    socket.onclose = ({ code, reason }) => this.#fell(socket, reason || `the connection was closed, with the code ${code}`);
   }
 
   #send(request, timeout) {
     const socket = this.#socket;
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.#fell(socket), timeout);
+      const timer = setTimeout(() => this.#fell(socket, `no answer in ${timeout / 1000} s`), timeout);
       this.#waiting.set(id, { resolve, reject, timer });
       socket.send(JSON.stringify({ id, request }));
     });
@@ -112,10 +113,10 @@ export class Connection {
     else waiting.resolve(message.response);
   }
 
-  #fell(socket) {
+  #fell(socket, reason) {
     if (socket !== this.#socket) return;
     this.#drop();
-    this.on.lost();
+    this.on.lost(reason, this.#retryWait);
     this.#retry = setTimeout(() => this.#open(), this.#retryWait);
     this.#retryWait = Math.min(this.#retryWait * 2, MAX_RETRY);
   }

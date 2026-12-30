@@ -139,3 +139,25 @@ export function colorOf(nick, count) {
   for (const ch of nick.toLowerCase()) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
   return hash % count;
 }
+
+/** How long something took, with the two largest units. */
+export function lasted(milliseconds) {
+  const seconds = Math.floor(milliseconds / 1000);
+  const units = [
+    [Math.floor(seconds / 86400), "d"],
+    [Math.floor(seconds / 3600) % 24, "h"],
+    [Math.floor(seconds / 60) % 60, "min"],
+    [seconds % 60, "s"],
+  ];
+  const first = units.findIndex(([count]) => count > 0);
+  if (first < 0) return "0 s";
+  const parts = units.slice(first, first + 2).filter(([count]) => count > 0);
+  return parts.map(([count, unit]) => `${count} ${unit}`).join(" ");
+}
+
+/** The local date and time, as in 2026-12-30 20:54. */
+export function showDate(at) {
+  const date = new Date(at);
+  const two = (number) => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
