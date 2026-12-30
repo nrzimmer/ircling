@@ -7,11 +7,14 @@
 // Youtube playlist about the project: https://www.youtube.com/watch?v=qmmQAAJzM54&list=PLpM-Dvs8t0VZ1tPn-Qqdro3p_5s1HuMyF
 // Twitch: https://www.twitch.tv/tsoding
 
-use ircling_proto::{passwords, Command as Request, Kind, Network};
+use std::time::Duration;
+
+use ircling_proto::{lasted, passwords, Command as Request, Kind, Network, Sessions, Visit};
 
 use crate::model::{Model, SYSTEM};
 use crate::tui::commands::CmdErr::*;
 use crate::tui::commands::CmdOk::*;
+use crate::tui::widgets::chat::message::local_time;
 
 #[derive(Debug, PartialEq)]
 pub enum CmdOk {
@@ -130,6 +133,24 @@ const COMMANDS: &[Command] = &[
         description: "Send a line to the server as it is",
         signature: "/raw <line>",
         run: raw,
+    },
+    Command {
+        names: &["sessions"],
+        description: "Show who is connected to the daemon, from where, and who was before",
+        signature: "/sessions",
+        run: |model, _| {
+            model.ask_sessions();
+            Ok(Ran)
+        },
+    },
+    Command {
+        names: &["logoutweb"],
+        description: "Log out all the browsers. They need the password to enter again",
+        signature: "/logoutweb",
+        run: |model, _| {
+            model.act(Request::LogOutPages { password: None });
+            Ok(Ran)
+        },
     },
     Command {
         names: &["log"],
@@ -398,6 +419,33 @@ pub fn manual() -> Vec<(String, String)> {
     manual
 }
 
+/// Who is connected to the daemon and who was, in the same way as the manual.
+pub fn describe_sessions(sessions: &Sessions, now: i64) -> Vec<(String, String)> {
+    let title = |text: &str| (text.to_string(), String::new());
+    let time = |at: i64| local_time(at).format("%Y-%m-%d %H:%M").to_string();
+    let describe = |visit: &Visit, is_connected: bool| {
+        let until = visit.until.or(is_connected.then_some(now));
+        let length = until.map(|until| lasted(Duration::from_millis(until.saturating_sub(visit.since).max(0) as u64)));
+        let length = length.unwrap_or_else(|| "until the daemon stopped".to_string());
+        let own = if visit.own { " - this one" } else { "" };
+        let text = format!("{} | {} | {} | {length}{own}", visit.address, visit.what, time(visit.since));
+        (visit.name.clone(), text)
+    };
+    let mut page = vec![title("CONNECTED NOW")];
+    page.extend(sessions.connected.iter().map(|visit| describe(visit, true)));
+    page.push(title(""));
+    page.push(title("BEFORE"));
+    page.extend(sessions.history.iter().map(|visit| describe(visit, false)));
+    if sessions.history.is_empty() {
+        page.push(title("Nobody yet"));
+    }
+    page.push(title(""));
+    page.push(title(
+        "/logoutweb logs out all the browsers. For only one of them, use irclingd access revoke <name>",
+    ));
+    page
+}
+
 fn help(_: &mut Model, argument: &str) -> CommandResult {
     let describe = |command: &Command| format!("{} - {}", command.signature, command.description);
     if argument.is_empty() {
@@ -412,6 +460,26 @@ fn help(_: &mut Model, argument: &str) -> CommandResult {
 mod tests {
     use super::*;
     use crate::cache::Cache;
+
+    #[test]
+    fn describes_who_is_connected() {
+        let visit = |name: &str, until, own| Visit {
+            name: name.into(),
+            what: "Firefox in Linux".into(),
+            address: "192.0.2.7".into(),
+            since: 0,
+            until,
+            own,
+        };
+        let sessions = Sessions {
+            connected: vec![visit("web-1", None, true)],
+            history: vec![visit("web-2", Some(60_000), false), visit("web-3", None, false)],
+        };
+        let page = describe_sessions(&sessions, 3_600_000);
+        let find = |name: &str| page.iter().find(|(left, _)| left == name).unwrap().1.clone();
+        assert!(find("web-1").starts_with("192.0.2.7 | Firefox in Linux | ") && find("web-1").ends_with("| 1 h - this one"));
+        assert!(find("web-2").ends_with("| 1 min") && find("web-3").ends_with("| until the daemon stopped"));
+    }
 
     #[test]
     fn recognizes_passwords() {

@@ -1,6 +1,7 @@
 //! The login of the page: a password becomes the session of a browser, in a cookie that scripts can't read.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +19,8 @@ use crate::server::{now, origin_of, Peer, Shared};
 
 const MAX_BODY: usize = 8 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
-/// The daemon ends the session much before, if it is not used. This is the most that browsers accept.
+/// The daemon ends the session much before, if it is not used. This is the most that browsers accept, and it starts
+/// again in each connection.
 const COOKIE_LIFE: Duration = Duration::from_secs(400 * 24 * 60 * 60);
 
 /// Wrong passwords that an address can give before it has to wait.
@@ -87,6 +89,49 @@ pub fn group(address: IpAddr) -> IpAddr {
 #[derive(Deserialize)]
 struct Login {
     password: String,
+    /// End the sessions of all the other browsers, and the one that this browser had
+    #[serde(default)]
+    only: bool,
+}
+
+/// Why a password was not accepted.
+pub enum Refusal {
+    /// Too many wrong ones. Has how many seconds to wait.
+    Wait(u64),
+    NoPassword,
+    Wrong,
+    Failed(String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Refusal::Wait(seconds) => write!(f, "Too many wrong passwords. Try again in {} min", seconds.div_ceil(60)),
+            Refusal::NoPassword => write!(f, "There is no password yet. Create it with: irclingd access password"),
+            Refusal::Wrong => write!(f, "Wrong password"),
+            Refusal::Failed(e) => write!(f, "Failed to check the password: {e}"),
+        }
+    }
+}
+
+/// Checks the password of the page, limiting who guesses. Returns its hash.
+pub async fn check_password(shared: &Shared, peer: &Peer, password: String) -> Result<String, Refusal> {
+    // One at a time: each one uses a good amount of memory, and the limit has to see the one before
+    let mut attempts = shared.attempts.lock().await;
+    let is_known = shared.access.is_known(peer.address, now()).unwrap_or(false);
+    if let Some(wait) = attempts.wait(peer.address, is_known, Instant::now()) {
+        return Err(Refusal::Wait(wait.as_secs() + 1));
+    }
+    let hash = shared.access.password().map_err(Refusal::Failed)?.ok_or(Refusal::NoPassword)?;
+    let expected = hash.clone();
+    let is_right = tokio::task::spawn_blocking(move || is_password(&password, &expected)).await.unwrap_or(false);
+    if !is_right {
+        attempts.failed(peer.address, Instant::now());
+        say(format!("Refused a wrong password from {peer}"));
+        return Err(Refusal::Wrong);
+    }
+    attempts.succeeded(peer.address);
+    Ok(hash)
 }
 
 pub async fn log_in(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: Body) -> Response {
@@ -100,39 +145,40 @@ pub async fn log_in(State(shared): State<Arc<Shared>>, ConnectInfo(peer): Connec
         return answer(StatusCode::SERVICE_UNAVAILABLE, "Too many connections. Try again later");
     };
     let body = timeout(BODY_TIMEOUT, to_bytes(body, MAX_BODY)).await;
-    let Some(Login { password }) = body.ok().and_then(Result::ok).and_then(|body| serde_json::from_slice(&body).ok()) else {
+    let Some(Login { password, only }) = body.ok().and_then(Result::ok).and_then(|body| serde_json::from_slice(&body).ok()) else {
         return answer(StatusCode::BAD_REQUEST, "Invalid login");
     };
 
-    // One at a time: each one uses a good amount of memory, and the limit has to see the one before
-    let mut attempts = shared.attempts.lock().await;
-    let is_known = shared.access.is_known(peer.address, now()).unwrap_or(false);
-    if let Some(wait) = attempts.wait(peer.address, is_known, Instant::now()) {
-        let seconds = wait.as_secs() + 1;
-        let message = format!("Too many wrong passwords. Try again in {} min", seconds.div_ceil(60));
-        let mut response = answer(StatusCode::TOO_MANY_REQUESTS, &message);
-        response.headers_mut().insert(header::RETRY_AFTER, seconds.into());
-        return response;
-    }
-    let hash = match shared.access.password() {
-        Ok(Some(hash)) => hash,
-        Ok(None) => return answer(StatusCode::CONFLICT, "There is no password yet. Create it with: irclingd access password"),
-        Err(e) => return failure(&e),
+    let hash = match check_password(&shared, &peer, password).await {
+        Ok(hash) => hash,
+        Err(refusal) => {
+            let status = match refusal {
+                Refusal::Wait(_) => StatusCode::TOO_MANY_REQUESTS,
+                Refusal::NoPassword => StatusCode::CONFLICT,
+                Refusal::Wrong => StatusCode::UNAUTHORIZED,
+                Refusal::Failed(e) => return failure(&e),
+            };
+            let mut response = answer(status, &refusal.to_string());
+            if let Refusal::Wait(seconds) = refusal {
+                response.headers_mut().insert(header::RETRY_AFTER, seconds.into());
+            }
+            return response;
+        }
     };
-    let expected = hash.clone();
-    let is_right = tokio::task::spawn_blocking(move || is_password(&password, &expected)).await.unwrap_or(false);
-    if !is_right {
-        attempts.failed(peer.address, Instant::now());
-        say(format!("Refused a wrong password from {peer}"));
-        return answer(StatusCode::UNAUTHORIZED, "Wrong password");
-    }
-    attempts.succeeded(peer.address);
-    drop(attempts);
 
     let agent = headers.get(header::USER_AGENT).and_then(|value| value.to_str().ok()).unwrap_or_default();
-    match shared.access.open_session(&hash, &browser(agent), peer.address, now()) {
+    let browser = browser(agent);
+    let opened = match only {
+        true => {
+            let old = session(&headers, origin).unwrap_or_default();
+            shared.access.open_only_session(&hash, &browser, peer.address, now(), old)
+        }
+        false => shared.access.open_session(&hash, &browser, peer.address, now()),
+    };
+    match opened {
         Ok(Some((name, secret))) => {
-            say(format!("New session {name} from {peer}"));
+            let others = if only { ", ending all the other ones of browsers" } else { "" };
+            say(format!("New session {name} from {peer}{others}"));
             with_cookie(origin, &secret, COOKIE_LIFE)
         }
         Ok(None) => answer(StatusCode::UNAUTHORIZED, "Wrong password"),
@@ -173,12 +219,20 @@ fn cookie_for(origin: &str) -> (&'static str, &'static str) {
 }
 
 fn with_cookie(origin: &str, secret: &str, life: Duration) -> Response {
+    let mut response = answer(StatusCode::NO_CONTENT, "");
+    response.headers_mut().insert(header::SET_COOKIE, cookie(origin, secret, life));
+    response
+}
+
+fn cookie(origin: &str, secret: &str, life: Duration) -> HeaderValue {
     let (name, secure) = cookie_for(origin);
     let cookie = format!("{name}={secret}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}", life.as_secs());
-    let mut response = answer(StatusCode::NO_CONTENT, "");
-    let cookie = HeaderValue::from_str(&cookie).expect("the secret is hexadecimal");
-    response.headers_mut().insert(header::SET_COOKIE, cookie);
-    response
+    HeaderValue::from_str(&cookie).expect("the secret is hexadecimal")
+}
+
+/// The same cookie of a valid session, but starting its life again, so that who uses the page never has to log in.
+pub fn renewed_cookie(origin: &str, secret: &str) -> HeaderValue {
+    cookie(origin, secret, COOKIE_LIFE)
 }
 
 /// The secret in the cookie of a page.

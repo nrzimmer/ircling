@@ -213,8 +213,13 @@ irclingd access revoke notebook   # a name of the list. Who is using it is out i
   `~/.local/share/ircling/token`, called `local`, is for the computer of the daemon. Use `irclingd access revoke local`
   to replace it.
 - **Web interface**: a password, which starts a session in that browser. In the list they have names such as `web-3`. A
-  session ends with "Log out" in Help, when it is revoked, after 30 days without use, or 400 days after the login.
+  session ends with "Log out" in Help, when it is revoked, or after 30 days without use.
   Changing the password ends all of them.
+
+`/sessions` shows, in both interfaces, who is connected now and who was before, with the address and the browser of each
+one. In the web it is also in Help, and needs the password again. There, "Log out other browsers"
+ends the sessions of all the others and gives a new cookie to this one, so that a stolen copy of it stops working too. To
+end all of them, use the other button, or `/logoutweb` in the terminal.
 
 ![Creating the password and a token, and listing who may enter](docs/screenshots/access.png)
 

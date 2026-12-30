@@ -85,6 +85,7 @@ h2:focus-visible {
 }
 .buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   justify-content: flex-end;
 }
@@ -385,6 +386,14 @@ dialog::backdrop {
 dialog form {
   display: grid;
   gap: 0.7rem;
+}
+#sessions-lists ul {
+  margin: 0.3rem 0 1rem;
+}
+#sessions-lists li {
+  padding: 0.3rem 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
 }
 dl {
   display: grid;

@@ -717,6 +717,97 @@ fn pages_enter_with_the_password() {
     daemon.stop();
 }
 
+#[test]
+fn tells_who_is_connected_and_logs_out_the_pages() {
+    let home = Home::new(1, 100);
+    let daemon = home.start();
+    set_password(&home, "a good password");
+    let origin = format!("http://{}", daemon.address);
+    let page = format!("Origin: {origin}\r\nUser-Agent: X (Linux) Firefox/1\r\nX-Forwarded-For: 192.0.2.7\r\n");
+    let (_, cookie, _) = post(&daemon, "/login", &page, r#"{"password":"a good password"}"#);
+    let cookie = cookie.unwrap();
+    let open = |secret: &str| {
+        let mut request = format!("ws://{}/ws", daemon.address).into_client_request().unwrap();
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+        request.headers_mut().insert("Cookie", secret.parse().unwrap());
+        request.headers_mut().insert("X-Forwarded-For", "192.0.2.7".parse().unwrap());
+        let (socket, response) = tungstenite::connect(request).unwrap();
+        let mut client = Client {
+            socket,
+            next_id: 1,
+            events: Vec::new(),
+        };
+        let hello = client.request(Command::Hello { version: VERSION, token: None });
+        let renewed = response.headers().get("Set-Cookie").map(|cookie| cookie.to_str().unwrap().to_string());
+        (client, hello.is_ok(), renewed)
+    };
+    let secret = cookie.split(';').next().unwrap();
+    let (mut browser, true, renewed) = open(secret) else { panic!() };
+    // The life of the cookie starts again, but only if it is good
+    assert_eq!(renewed.as_deref(), Some(cookie.as_str()));
+    assert!(matches!(open("ircling=0"), (_, false, None)));
+    let (mut program, _) = Client::connect(&daemon);
+    drop(Client::connect(&daemon));
+
+    // A page has to give the password, and a program doesn't
+    let password = |text: &str| Some(text.to_string());
+    for wrong in [None, password("wrong")] {
+        assert_eq!(browser.request(Command::Sessions { password: wrong.clone() }), Err(ErrorCode::Password));
+        assert_eq!(browser.request(Command::LogOutPages { password: wrong }), Err(ErrorCode::Password));
+    }
+    let start = Instant::now();
+    let sessions = loop {
+        let Ok(Response::Sessions(sessions)) = program.request(Command::Sessions { password: None }) else {
+            panic!()
+        };
+        if sessions.history.len() == 1 {
+            break sessions;
+        }
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(20));
+    };
+    let connected: Vec<_> = sessions
+        .connected
+        .iter()
+        .map(|visit| (visit.name.as_str(), visit.address.as_str(), visit.own))
+        .collect();
+    assert_eq!(connected, [("local", "127.0.0.1", true), ("web-1", "192.0.2.7", false)]);
+    assert_eq!(sessions.connected[1].what, "Firefox in Linux");
+    assert!(sessions.history[0].name == "local" && sessions.history[0].until.is_some());
+    let Ok(Response::Sessions(sessions)) = browser.request(Command::Sessions {
+        password: password("a good password"),
+    }) else {
+        panic!()
+    };
+    assert!(sessions.connected[1].own);
+
+    // Only this browser stays, with another cookie. A copy of the old one is out, even if it is connected
+    let (mut thief, true, _) = open(secret) else { panic!() };
+    let with_cookie = format!("{page}Cookie: {secret}\r\n");
+    assert_eq!(post(&daemon, "/login", &with_cookie, r#"{"password":"wrong","only":true}"#).0, 401);
+    assert!(open(secret).1);
+    let (status, cookie, _) = post(&daemon, "/login", &with_cookie, r#"{"password":"a good password","only":true}"#);
+    assert_eq!(status, 204);
+    wait_closed(&mut thief);
+    wait_closed(&mut browser);
+    assert!(!open(secret).1);
+    let cookie = cookie.unwrap();
+    let secret = cookie.split(';').next().unwrap();
+    let (mut browser, true, _) = open(secret) else { panic!() };
+    program.request(Command::Sessions { password: None }).unwrap();
+
+    let answer = browser.request(Command::LogOutPages {
+        password: password("a good password"),
+    });
+    assert_eq!(answer, Ok(Response::LoggedOut { count: 1 }));
+    wait_closed(&mut browser);
+    assert!(!open(secret).1);
+    // The programs stay, and can do the same without the password
+    assert_eq!(post(&daemon, "/login", &page, r#"{"password":"a good password"}"#).0, 204);
+    assert_eq!(program.request(Command::LogOutPages { password: None }), Ok(Response::LoggedOut { count: 1 }));
+    daemon.stop();
+}
+
 /// As a person does, with another process.
 fn set_password(home: &Home, password: &str) {
     let data = home.0.join("ircling");

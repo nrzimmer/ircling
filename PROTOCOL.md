@@ -13,7 +13,7 @@ A client sends requests, with any `id` it wants:
 {"id": 1, "request": {"type": "hello", "version": 1, "token": "..."}}
 ```
 
-The daemon answers each one, in order, with the same `id`, and sends events at any time:
+The daemon answers each one with the same `id`, in order except for the ones [about the sessions](#sessions), and sends events at any time:
 
 ```json
 {"type": "response", "id": 1, "response": {"type": "ok"}}
@@ -34,6 +34,21 @@ The daemon answers each one, in order, with the same `id`, and sends events at a
 
 A client whose token or session is revoked is disconnected in a few seconds, and gets the error `unauthorized` when it
 tries again.
+
+With `"only": true` in `/login`, the sessions of all the browsers end, and only the new one stays. The one of the cookie
+that the page already had also ends, with its connections, so the page has to connect again.
+
+Opening the WebSocket with the cookie of a valid session sets it again, so that it doesn't expire in who uses it.
+
+## Sessions
+
+- `sessions` tells who is `connected` to the daemon and the last ones that were, in `history`. Each one has the `name` of
+  `irclingd access list`, `what` it is, its `address`, and the times `since` and `until`, which is null if the daemon
+  stopped before it. The client that asks is the one with `own`.
+- `log_out_pages` ends the sessions of all the browsers, even the one that asks, and answers how many they were.
+
+A page has to send the `password` again in both. If it is wrong the error is `password`, with the same limits of the login.
+Programs don't need it.
 
 ## State
 

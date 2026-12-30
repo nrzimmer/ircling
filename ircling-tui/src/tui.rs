@@ -49,8 +49,10 @@ pub struct Window {
     buffer_list: BufferList,
     topic: Topic,
     chat: Chat,
-    /// In place of the chat, when it is open
+    /// In place of the chat, when it is open: the help, or who is connected
     help: Option<Chat>,
+    /// What is in it, with its name
+    page: (&'static str, Vec<(String, String)>),
     nicks: NickList,
     status: Status,
     prompt: Prompt,
@@ -102,6 +104,7 @@ impl Window {
             topic: Topic::new(width, height),
             chat: Chat::new(width, height),
             help: None,
+            page: Default::default(),
             nicks: NickList::new(width, height),
             status: Status::new(width, height),
             prompt: Prompt::new(width, height),
@@ -205,7 +208,7 @@ impl Window {
         );
 
         if self.help.is_some() {
-            self.open_help();
+            self.open_page();
         }
 
         self.status.resize(
@@ -548,9 +551,14 @@ impl Window {
     }
 
     fn open_help(&mut self) {
+        self.page = ("Help", commands::manual());
+        self.open_page();
+    }
+
+    fn open_page(&mut self) {
         let mut help = Chat::new(self.width, self.height);
         help.resize(self.chat.pos, self.chat.size);
-        help.set_manual(&commands::manual());
+        help.set_manual(&self.page.1);
         self.help = Some(help);
         self.model.changed = true;
     }
@@ -671,6 +679,12 @@ impl Window {
 
     /// Passes to the widgets what changed in the model.
     fn update(&mut self) {
+        if let Some(sessions) = self.model.sessions.take() {
+            self.page = ("Sessions", commands::describe_sessions(&sessions, chrono::Utc::now().timestamp_millis()));
+            self.open_page();
+            // It is being shown now
+            self.model.changed = false;
+        }
         if self.shown != self.model.current {
             self.shown = self.model.current;
             self.goal = None;
@@ -732,7 +746,7 @@ impl Window {
     fn describe_status(&self) -> String {
         if let Some(help) = &self.help {
             let more = if help.is_at_bottom() { "" } else { " | Page Down for more" };
-            return format!(" Help - F1 or Esc to close{more}");
+            return format!(" {} - F1 or Esc to close{more}", self.page.0);
         }
         let problem = |text: &Option<String>| text.as_ref().map(|text| format!(" - {}", strip_formatting(text))).unwrap_or_default();
         if !self.model.connected {

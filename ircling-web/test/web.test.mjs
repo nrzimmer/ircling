@@ -4,7 +4,7 @@ import { test } from "node:test";
 
 import { run } from "../public/commands.js";
 import { State, SYSTEM } from "../public/state.js";
-import { describe, findLinks, lasted, mentions, parseFormatting, showCodes, showName, stripFormatting } from "../public/text.js";
+import { describe, describeVisit, findLinks, lasted, mentions, parseFormatting, showCodes, showName, stripFormatting } from "../public/text.js";
 
 const line = (seq, params = ["#c", `m${seq}`], more = {}) => ({
   seq, at: seq, direction: "in", complete: true, text: "text", nick: "a", command: "PRIVMSG", params, ...more,
@@ -213,6 +213,15 @@ test("closes from a conversation down", async () => {
   state.show(SYSTEM);
   await run(state, {}, "/closebelow");
   assert.equal(requests.length, 0);
+});
+
+test("describes who is connected", () => {
+  const visit = { name: "web-1", what: "Firefox in Linux", address: "192.0.2.7", since: 0, until: null, own: true };
+  const [name, details] = describeVisit(visit, 3_600_000);
+  assert.equal(name, "web-1 (this one)");
+  assert.match(details, /^192\.0\.2\.7 \| Firefox in Linux \| .+ \| 1 h$/);
+  assert.match(describeVisit(visit)[1], /until the daemon stopped$/);
+  assert.match(describeVisit({ ...visit, until: 60_000 })[1], /1 min$/);
 });
 
 test("the log of the page", async () => {

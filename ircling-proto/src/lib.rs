@@ -105,6 +105,17 @@ pub enum Command {
         conversation: u64,
         seq: u64,
     },
+
+    /// Who is connected to the daemon and who was before. Pages have to give the password again.
+    Sessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    /// Ends the sessions of all the browsers, even of the one that asks. Pages have to give the password again.
+    LogOutPages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
 }
 
 /// Leaves out the secrets, since requests may be printed.
@@ -113,6 +124,8 @@ impl fmt::Debug for Command {
         let json = match self {
             Command::Hello { .. } => return write!(f, "Hello"),
             Command::Raw { .. } => return write!(f, "Raw"),
+            Command::Sessions { .. } => return write!(f, "Sessions"),
+            Command::LogOutPages { .. } => return write!(f, "LogOutPages"),
             _ => serde_json::to_string(self).unwrap_or_default(),
         };
         f.write_str(&json)
@@ -164,6 +177,8 @@ pub enum ErrorCode {
     /// Malformed request or parameter
     Invalid,
     NotFound,
+    /// The password that a request needs is wrong or missing, or there were too many wrong ones
+    Password,
     /// There is no connection to the network of the conversation
     NotConnected,
     /// Something failed in the daemon
@@ -188,6 +203,36 @@ pub enum Response {
     Checksum {
         checksums: Vec<String>,
     },
+    Sessions(Sessions),
+    LoggedOut {
+        /// How many browsers
+        count: u64,
+    },
+}
+
+/// The connections to the daemon, the newest ones first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Sessions {
+    pub connected: Vec<Visit>,
+    /// The last ones that ended
+    pub history: Vec<Visit>,
+}
+
+/// A connection of a client to the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Visit {
+    /// The one of `irclingd access list`
+    pub name: String,
+    /// What it is, such as the browser
+    pub what: String,
+    /// Where it came from
+    pub address: String,
+    pub since: i64,
+    /// When it ended. Not known if the daemon stopped before it.
+    pub until: Option<i64>,
+    /// It is the client that asked
+    #[serde(default)]
+    pub own: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

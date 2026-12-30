@@ -12,7 +12,7 @@ use std::{fs, io};
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use aws_lc_rs::{constant_time, digest, rand};
-use ircling_proto::files;
+use ircling_proto::{files, Visit};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::login::group;
@@ -28,6 +28,9 @@ const SESSION_LIFE: i64 = 30 * 24 * 60 * 60 * 1000;
 /// How old the time of the last use can be.
 const USE_PRECISION: i64 = 60 * 60 * 1000;
 const VERSION: i64 = 1;
+/// How many connections to remember, and how many of them to tell.
+const MAX_VISITS: i64 = 1000;
+const MAX_HISTORY: i64 = 200;
 
 /// Times are in milliseconds since 1970, in UTC.
 const SCHEMA: &str = "
@@ -47,6 +50,18 @@ CREATE TABLE access (
 );
 ";
 
+/// Not in the schema above, so that versions that don't know it can still use the file.
+const VISITS: &str = "
+CREATE TABLE IF NOT EXISTS visits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,        -- the one in access, which may no longer be there
+    detail TEXT NOT NULL,
+    address TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    until INTEGER              -- null while connected, or if the daemon stopped before
+);
+";
+
 /// How a client proved that it may enter.
 pub enum Pass {
     /// With the token of the file, which is this one
@@ -54,6 +69,8 @@ pub enum Pass {
     Stored {
         id: i64,
         name: String,
+        /// The browser, or nothing for a program
+        detail: String,
     },
 }
 
@@ -62,6 +79,15 @@ impl Pass {
         match self {
             Pass::Local(_) => LOCAL,
             Pass::Stored { name, .. } => name,
+        }
+    }
+
+    /// What is using it.
+    pub fn what(&self) -> &str {
+        match self {
+            Pass::Local(_) => "Token of the file",
+            Pass::Stored { detail, .. } if detail.is_empty() => "Token",
+            Pass::Stored { detail, .. } => detail,
         }
     }
 }
@@ -122,16 +148,16 @@ impl Access {
         let db = self.db();
         let found = db
             .query_row(
-                "SELECT id, name FROM access WHERE kind = ?1 AND hash = ?2 AND (kind = 'token' OR used_at > ?3)",
+                "SELECT id, name, detail FROM access WHERE kind = ?1 AND hash = ?2 AND (kind = 'token' OR used_at > ?3)",
                 params![kind, hash(secret), now - SESSION_LIFE],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some((id, name)) = found else { return Ok(None) };
+        let Some((id, name, detail)) = found else { return Ok(None) };
         // With the disk full it can't be written, but that is when entering matters the most
         let _ = db.execute("UPDATE access SET used_at = ?, address = ? WHERE id = ?", params![now, address.to_string(), id]);
-        Ok(Some(Pass::Stored { id, name }))
+        Ok(Some(Pass::Stored { id, name, detail }))
     }
 
     /// Whether someone who is connected may still be. Also keeps the time of the last use.
@@ -252,12 +278,28 @@ impl Access {
     /// Creates the session of a browser that gave the password with this hash. Returns its name and its secret, or
     /// `None` if the password was changed meanwhile.
     pub fn open_session(&self, password: &str, browser: &str, address: IpAddr, now: i64) -> Result<Option<(String, String)>, String> {
+        self.start_session(password, browser, address, now, None)
+    }
+
+    /// The same, but ends all the other sessions. The one with the secret `old`, of the same browser, gives its name to
+    /// the new one but also ends, so that a copy of its cookie is worth nothing, even if it is being used now.
+    pub fn open_only_session(&self, password: &str, browser: &str, address: IpAddr, now: i64, old: &str) -> Result<Option<(String, String)>, String> {
+        self.start_session(password, browser, address, now, Some(old))
+    }
+
+    fn start_session(&self, password: &str, browser: &str, address: IpAddr, now: i64, only_after: Option<&str>) -> Result<Option<(String, String)>, String> {
         let secret = secret()?;
         let hash = hash(&secret);
         let mut db = self.db();
         let mut write = || {
             let transaction = db.transaction()?;
             transaction.execute("DELETE FROM access WHERE kind = 'web' AND used_at <= ?", [now - SESSION_LIFE])?;
+            let mut old_name = None;
+            if let Some(old) = only_after {
+                let mut query = transaction.prepare("SELECT name FROM access WHERE kind = 'web' AND hash = ?")?;
+                old_name = query.query_row([self::hash(old)], |row| row.get::<_, String>(0)).optional()?;
+                transaction.execute("DELETE FROM access WHERE kind = 'web'", [])?;
+            }
             // The name has the id, which is only known afterwards
             let added = transaction.execute(
                 "INSERT INTO access (kind, name, hash, detail, created_at, used_at, address)
@@ -268,13 +310,62 @@ impl Access {
                 return Ok(None);
             }
             let id = transaction.last_insert_rowid();
-            let name = format!("{WEB}{id}");
+            let name = old_name.unwrap_or_else(|| format!("{WEB}{id}"));
             transaction.execute("UPDATE access SET name = ? WHERE id = ?", params![name, id])?;
             transaction.commit()?;
             Ok(Some(name))
         };
         let name = write().map_err(|e: rusqlite::Error| e.to_string())?;
         Ok(name.map(|name| (name, secret)))
+    }
+
+    /// Ends the sessions of all the browsers. Returns how many there were.
+    pub fn close_sessions(&self) -> Result<u64, String> {
+        let closed = self.db().execute("DELETE FROM access WHERE kind = 'web'", []).map_err(|e| e.to_string())?;
+        Ok(closed as u64)
+    }
+
+    /// Remembers that a client connected, and forgets the oldest ones. Returns the number to tell when it leaves.
+    pub fn entered(&self, visit: &Visit) -> Result<i64, String> {
+        let db = self.db();
+        let write = || {
+            db.execute(
+                "INSERT INTO visits (name, detail, address, since) VALUES (?, ?, ?, ?)",
+                params![visit.name, visit.what, visit.address, visit.since],
+            )?;
+            let id = db.last_insert_rowid();
+            db.execute("DELETE FROM visits WHERE id <= ?", [id - MAX_VISITS])?;
+            Ok(id)
+        };
+        write().map_err(|e: rusqlite::Error| e.to_string())
+    }
+
+    pub fn left(&self, id: i64, now: i64) -> Result<(), String> {
+        let updated = self.db().execute("UPDATE visits SET until = ? WHERE id = ?", [now, id]);
+        updated.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// The last connections, from the newest one, without the ones with these numbers.
+    pub fn history(&self, connected: &[i64]) -> Result<Vec<Visit>, String> {
+        let db = self.db();
+        let read = || {
+            let mut query = db.prepare("SELECT id, name, detail, address, since, until FROM visits ORDER BY id DESC LIMIT ?")?;
+            let rows = query.query_map([MAX_HISTORY + connected.len() as i64], |row| {
+                let visit = Visit {
+                    name: row.get(1)?,
+                    what: row.get(2)?,
+                    address: row.get(3)?,
+                    since: row.get(4)?,
+                    until: row.get(5)?,
+                    own: false,
+                };
+                Ok((row.get::<_, i64>(0)?, visit))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        };
+        let visits = read().map_err(|e: rusqlite::Error| e.to_string())?;
+        let ended = visits.into_iter().filter(|(id, _)| !connected.contains(id)).map(|(_, visit)| visit);
+        Ok(ended.take(MAX_HISTORY as usize).collect())
     }
 
     /// Ends the session of a browser, given its cookie. Returns its name if there was one.
@@ -301,6 +392,7 @@ fn prepare(mut db: Connection) -> rusqlite::Result<Connection> {
             return Err(rusqlite::Error::SqliteFailure(error, Some(format!("unknown version {version}"))));
         }
     }
+    transaction.execute_batch(VISITS)?;
     transaction.commit()?;
     Ok(db)
 }
@@ -393,6 +485,27 @@ mod tests {
     }
 
     #[test]
+    fn remembers_the_last_connections() {
+        let (_folder, access) = access("visits");
+        let visit = |since| Visit {
+            name: "web-1".into(),
+            what: "Firefox".into(),
+            address: "192.0.2.1".into(),
+            since,
+            until: None,
+            own: false,
+        };
+        let ids: Vec<i64> = (0..MAX_VISITS + 5).map(|i| access.entered(&visit(i)).unwrap()).collect();
+        let (last, before) = (ids[ids.len() - 1], ids[ids.len() - 2]);
+        access.left(before, 5000).unwrap();
+        let history = access.history(&[last]).unwrap();
+        assert_eq!((history.len() as i64, history[0].until, history[1].until), (MAX_HISTORY, Some(5000), None));
+        assert_eq!(history[0].since, MAX_VISITS + 3);
+        let count: i64 = access.db().query_row("SELECT count(*) FROM visits", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, MAX_VISITS);
+    }
+
+    #[test]
     fn sessions_expire_without_use() {
         let (_folder, access) = access("sessions");
         assert_eq!(access.password().unwrap(), None);
@@ -417,6 +530,17 @@ mod tests {
         assert_eq!((name.as_str(), access.list(117 * DAY).unwrap().len()), ("web-2", 1));
         assert_eq!(access.close_session(&secret).unwrap().as_deref(), Some("web-2"));
         assert_eq!(access.close_session(&secret).unwrap(), None);
+
+        // The only session has the name of the old one of the same browser, but neither its secret nor its connections
+        let (name, old) = open(&hash, 0).unwrap();
+        let (_, other) = open(&hash, 0).unwrap();
+        let connected = access.check_session(&old, HOME, 1).unwrap().unwrap();
+        assert_eq!(access.open_only_session("another hash", "Firefox", HOME, 1, &old).unwrap(), None);
+        assert!(access.check_session(&other, HOME, 1).unwrap().is_some());
+        let (new_name, new) = access.open_only_session(&hash, "Firefox", HOME, 1, &old).unwrap().unwrap();
+        assert_eq!((&new_name, access.list(1).unwrap().len()), (&name, 1));
+        assert!(!access.is_valid(&connected, 1) && access.check_session(&new, HOME, 1).unwrap().is_some());
+        assert!([&old, &other].iter().all(|secret| access.check_session(secret, HOME, 1).unwrap().is_none()));
 
         // Another password ends the sessions, and who was entering with the old one doesn't
         let (_, secret) = open(&hash, 0).unwrap();

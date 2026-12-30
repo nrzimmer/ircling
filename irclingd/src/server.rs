@@ -1,10 +1,10 @@
 //! Where clients connect: the WebSocket, and the login of the page.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::extract::ws::{Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade};
@@ -13,7 +13,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use ircling_proto::{lasted, Command, ErrorCode, Message, Request, VERSION};
+use ircling_proto::{lasted, Command, ErrorCode, Message, Request, Response as Answer, Sessions, Visit, VERSION};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::Mutex;
 use tokio::time::{interval, timeout, Instant};
@@ -45,8 +45,8 @@ pub struct Shared {
     pub allowed_origins: Vec<String>,
     pub core: mpsc::Sender<Input>,
     pub sessions: AtomicU64,
-    /// Clients connected now
-    pub connected: AtomicUsize,
+    /// Clients connected now, by session, with their numbers in the history if it could be written
+    pub connected: std::sync::Mutex<BTreeMap<u64, (Option<i64>, Visit)>>,
     /// Room for the connections that did not say hello yet
     pub strangers: Arc<Strangers>,
 }
@@ -94,6 +94,50 @@ impl Shared {
     /// Browsers let any page connect to any address, but tell which page it is.
     pub fn allows(&self, origin: &str) -> bool {
         self.allowed_origins.iter().any(|allowed| origin == allowed)
+    }
+
+    fn connected(&self) -> MutexGuard<'_, BTreeMap<u64, (Option<i64>, Visit)>> {
+        self.connected.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a client to the ones that are connected. Returns how many there are.
+    fn entered(&self, client: &Visitor) -> usize {
+        let visit = Visit {
+            name: client.pass.name().to_string(),
+            what: client.pass.what().to_string(),
+            address: client.peer.address.to_canonical().to_string(),
+            since: now(),
+            until: None,
+            own: false,
+        };
+        let id = self.access.entered(&visit);
+        let id = id.map_err(|e| say(format!("Failed to write the history of connections: {e}"))).ok();
+        let mut connected = self.connected();
+        connected.insert(client.session, (id, visit));
+        connected.len()
+    }
+
+    fn left(&self, session: u64) -> usize {
+        let (visit, count) = {
+            let mut connected = self.connected();
+            (connected.remove(&session), connected.len())
+        };
+        if let Some((Some(id), _)) = visit {
+            if let Err(e) = self.access.left(id, now()) {
+                say(format!("Failed to write the history of connections: {e}"));
+            }
+        }
+        count
+    }
+
+    fn sessions(&self, own: u64) -> Result<Sessions, String> {
+        let connected = self.connected().clone();
+        let ids: Vec<i64> = connected.values().filter_map(|(id, _)| *id).collect();
+        let connected = connected.into_iter().rev().map(|(session, (_, visit))| Visit { own: session == own, ..visit });
+        Ok(Sessions {
+            connected: connected.collect(),
+            history: self.access.history(&ids)?,
+        })
     }
 }
 
@@ -150,6 +194,15 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .with_state(shared)
 }
 
+/// A client that already proved who it is.
+struct Visitor {
+    session: u64,
+    pass: Pass,
+    peer: Peer,
+    /// It is a page, where someone else may have found it open
+    is_page: bool,
+}
+
 async fn upgrade(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
     let peer = Peer::new(peer, &headers);
     let credential = match origin_of(&headers) {
@@ -163,14 +216,26 @@ async fn upgrade(State(shared): State<Arc<Shared>>, ConnectInfo(peer): ConnectIn
     let Some(place) = shared.strangers.enter(peer.address) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let renewed = match (&credential, origin_of(&headers)) {
+        (Credential::Session(Some(secret)), Some(origin)) => {
+            let is_valid = matches!(shared.access.check_session(secret, peer.address, now()), Ok(Some(_)));
+            is_valid.then(|| login::renewed_cookie(origin, secret))
+        }
+        _ => None,
+    };
     // The frame too: its size is reserved as soon as its header arrives, and the default is 16 MiB
-    upgrade
+    let mut response = upgrade
         .max_message_size(MAX_REQUEST)
         .max_frame_size(MAX_REQUEST)
-        .on_upgrade(move |socket| serve(socket, shared, peer, credential, place))
+        .on_upgrade(move |socket| serve(socket, shared, peer, credential, place));
+    if let Some(cookie) = renewed {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 async fn serve(mut socket: WebSocket, shared: Arc<Shared>, peer: Peer, credential: Credential, place: Place) {
+    let is_page = matches!(credential, Credential::Session(_));
     let greeting = greet(&mut socket, &shared.access, credential, peer.address).await;
     drop(place);
     let (id, pass) = match greeting {
@@ -194,18 +259,24 @@ async fn serve(mut socket: WebSocket, shared: Arc<Shared>, peer: Peer, credentia
         return;
     }
     let since = Instant::now();
-    let count = shared.connected.fetch_add(1, Ordering::Relaxed) + 1;
-    say(format!("Client {session} connected from {peer} as {}. {count} connected", pass.name()));
+    let client = Visitor { session, pass, peer, is_page };
+    let count = shared.entered(&client);
+    say(format!(
+        "Client {session} connected from {} as {}. {count} connected",
+        client.peer,
+        client.pass.name()
+    ));
 
-    let reason = relay(&mut socket, session, &pass, messages, &shared).await;
+    let reason = relay(&mut socket, &client, messages, &shared).await;
 
     let _ = shared.core.send(Input::Closed { session });
-    let count = shared.connected.fetch_sub(1, Ordering::Relaxed) - 1;
+    let count = shared.left(session);
     say(format!("Client {session} {reason}, after {}. {count} connected", lasted(since.elapsed())));
 }
 
 /// Passes messages both ways until the connection ends, and tells how it did.
-async fn relay(socket: &mut WebSocket, session: u64, pass: &Pass, mut messages: Receiver<Arc<str>>, shared: &Shared) -> String {
+async fn relay(socket: &mut WebSocket, client: &Visitor, mut messages: Receiver<Arc<str>>, shared: &Shared) -> String {
+    let session = client.session;
     let mut ping = interval(PING_INTERVAL);
     let mut check = interval(CHECK_INTERVAL);
     let mut last_received = Instant::now();
@@ -236,6 +307,21 @@ async fn relay(socket: &mut WebSocket, session: u64, pass: &Pass, mut messages: 
                     None => return "was lost".to_string(),
                 };
                 let input = match serde_json::from_str::<Request>(&text) {
+                    Ok(Request {
+                        id,
+                        request: request @ (Command::Sessions { .. } | Command::LogOutPages { .. }),
+                    }) => {
+                        let answer = match about_sessions(request, client, shared).await {
+                            Ok(response) => Message::Response { id, response },
+                            Err((code, message)) => error(Some(id), code, message),
+                        };
+                        if send(socket, &answer).await.is_err() {
+                            return "was lost".to_string();
+                        }
+                        // Checking the password may have waited for others
+                        last_received = Instant::now();
+                        continue;
+                    }
                     Ok(Request { id, request }) => Input::Request { session, id, command: request },
                     Err(e) => {
                         // Still uses the id if there is one, so that the client knows which request it was
@@ -251,7 +337,7 @@ async fn relay(socket: &mut WebSocket, session: u64, pass: &Pass, mut messages: 
                 }
             }
             _ = check.tick() => {
-                if !shared.access.is_valid(pass, now()) {
+                if !shared.access.is_valid(&client.pass, now()) {
                     let _ = timeout(HELLO_TIMEOUT, socket.send(Frame::Close(None))).await;
                     return "was revoked".to_string();
                 }
@@ -266,6 +352,26 @@ async fn relay(socket: &mut WebSocket, session: u64, pass: &Pass, mut messages: 
             }
         }
     }
+}
+
+/// The requests that are about the clients, and not about IRC.
+async fn about_sessions(command: Command, client: &Visitor, shared: &Shared) -> Result<Answer, (ErrorCode, String)> {
+    let is_log_out = matches!(command, Command::LogOutPages { .. });
+    if client.is_page {
+        let (Command::Sessions { password } | Command::LogOutPages { password }) = command else {
+            return Err((ErrorCode::Invalid, "Not about the sessions".to_string()));
+        };
+        let password = password.ok_or((ErrorCode::Password, "The password is needed".to_string()))?;
+        let checked = login::check_password(shared, &client.peer, password).await;
+        checked.map_err(|refusal| (ErrorCode::Password, refusal.to_string()))?;
+    }
+    let internal = |e| (ErrorCode::Internal, e);
+    if !is_log_out {
+        return shared.sessions(client.session).map(Answer::Sessions).map_err(internal);
+    }
+    let count = shared.access.close_sessions().map_err(internal)?;
+    say(format!("Client {} ended the sessions of all the browsers. There were {count}", client.session));
+    Ok(Answer::LoggedOut { count })
 }
 
 /// Waits for a valid `hello` and returns its id and who it is, or what to answer before closing.

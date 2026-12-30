@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::AtomicU64;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
@@ -118,7 +118,7 @@ impl Daemon {
             allowed_origins,
             core: sender.clone(),
             sessions: AtomicU64::new(1),
-            connected: AtomicUsize::new(0),
+            connected: Default::default(),
             strangers: Arc::default(),
         };
         let router = server::router(Arc::new(shared));

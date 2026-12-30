@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ircling_proto::{
-    lasted, Checksum, Command, Conversation, ErrorCode, Event, Hello, Kind, Line, Log, Members, Message, Network, Range, Request, Response, Status, BLOCK,
+    lasted, Checksum, Command, Conversation, ErrorCode, Event, Hello, Kind, Line, Log, Members, Message, Network, Range, Request, Response, Sessions, Status,
+    BLOCK,
 };
 use rusqlite::Result;
 
@@ -68,6 +69,8 @@ enum Purpose {
     ConnectTo {
         network: String,
     },
+    /// To show who is connected to the daemon
+    Sessions,
     Quiet,
 }
 
@@ -166,6 +169,8 @@ pub struct Model {
     online_since: Option<Instant>,
     /// A channel to show as soon as we are in it
     awaited: Option<String>,
+    /// Who is connected to the daemon, to be shown as soon as it arrives
+    pub sessions: Option<Sessions>,
     /// Something changed since the last time it was drawn
     pub changed: bool,
 }
@@ -191,6 +196,7 @@ impl Model {
             news: None,
             online_since: None,
             awaited: None,
+            sessions: None,
             changed: true,
         }
     }
@@ -802,6 +808,18 @@ impl Model {
                 }
                 Ok(())
             }
+            (Purpose::Sessions, Response::Sessions(sessions)) => {
+                self.sessions = Some(sessions);
+                Ok(())
+            }
+            (_, Response::LoggedOut { count }) => {
+                self.note(match count {
+                    0 => "No browser was logged in".to_string(),
+                    1 => "1 browser was logged out".to_string(),
+                    _ => format!("{count} browsers were logged out"),
+                });
+                Ok(())
+            }
             (Purpose::ConnectTo { network }, Response::Ok) => {
                 self.act(Command::Connect { network });
                 Ok(())
@@ -997,6 +1015,11 @@ impl Model {
     /// Opens a private conversation and shows it, saying something if there is a text.
     pub fn query(&mut self, nick: String, text: Option<String>) {
         self.request(Command::Query { nick }, Purpose::Query { text });
+    }
+
+    /// Asks who is connected to the daemon, and who was.
+    pub fn ask_sessions(&mut self) {
+        self.request(Command::Sessions { password: None }, Purpose::Sessions);
     }
 
     /// Connects to a network, adding it to the configuration of the daemon if it is new or different.

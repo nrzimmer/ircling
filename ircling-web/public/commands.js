@@ -127,6 +127,12 @@ export const COMMANDS = [
     },
   },
   {
+    names: ["sessions"],
+    usage: "/sessions",
+    description: "Show who is connected to the daemon, from where, and who was before. Can log out all the browsers",
+    run: (_, __, view) => view.openSessions(),
+  },
+  {
     names: ["log"],
     usage: "/log",
     description: "Show every line as it was on the network, or go back to normal",

@@ -85,7 +85,28 @@
         <p id="question"></p>
         <div class="buttons">
           <button value="cancel">Cancel</button>
-          <button value="ok" class="primary">Leave</button>
+          <button id="confirm-ok" value="ok" class="primary">Leave</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="sessions">
+      <form>
+        <h2>Sessions</h2>
+        <label for="sessions-password">Password of this page</label>
+        <input id="sessions-password" type="password" autocomplete="current-password" required />
+        <p id="sessions-problem" class="problem" role="alert"></p>
+        <div id="sessions-lists" hidden>
+          <h2>Connected now</h2>
+          <ul id="connected"></ul>
+          <h2>Before</h2>
+          <ul id="visits"></ul>
+        </div>
+        <div class="buttons">
+          <button type="button" id="log-out-others" hidden>Log out other browsers</button>
+          <button type="button" id="log-out-all" hidden>Log out all browsers</button>
+          <button type="button" id="close-sessions">Close</button>
+          <button class="primary">Show</button>
         </div>
       </form>
     </dialog>
@@ -98,6 +119,7 @@
         <dl id="commands"></dl>
         <p>Anything else you type is said in the conversation. To say something that starts with /, type // instead.</p>
         <div class="buttons">
+          <button value="sessions">Sessions</button>
           <button value="logout">Log out</button>
           <button value="cancel" class="primary">Close</button>
         </div>

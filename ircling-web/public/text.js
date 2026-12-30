@@ -155,6 +155,13 @@ export function lasted(milliseconds) {
   return parts.map(([count, unit]) => `${count} ${unit}`).join(" ");
 }
 
+/** What to show of a connection to the daemon: its name and the rest. `now` is for the ones that didn't end. */
+export function describeVisit({ name, what, address, since, until, own }, now = null) {
+  const end = until ?? now;
+  const length = end === null ? "until the daemon stopped" : lasted(Math.max(0, end - since));
+  return [`${name}${own ? " (this one)" : ""}`, `${address} | ${what} | ${showDate(since)} | ${length}`];
+}
+
 /** The local date and time, as in 2026-12-30 20:54. */
 export function showDate(at) {
   const date = new Date(at);

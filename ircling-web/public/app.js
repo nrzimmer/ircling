@@ -4,7 +4,7 @@ import { COMMANDS, run } from "./commands.js";
 import { Connection } from "./connection.js";
 import { Lines, element, fillText } from "./lines.js";
 import { State, SYSTEM } from "./state.js";
-import { showName, stripFormatting } from "./text.js";
+import { describeVisit, showName, stripFormatting } from "./text.js";
 
 const CURRENT = "ircling-current";
 const KEYS = [
@@ -69,6 +69,10 @@ const view = {
     schedule();
   },
   openHelp: () => $("help").showModal(),
+  openSessions() {
+    clearSessions();
+    $("sessions").showModal();
+  },
 };
 
 /** The page is in front of the user, and not covered by a list. */
@@ -258,8 +262,7 @@ $("leave").onclick = async () => {
   const chat = state.current;
   if (!chat) return;
   if (chat.info.joined) {
-    $("question").textContent = `Leave ${showName(chat.info.name)}? The log is kept.`;
-    if ((await ask($("confirm"))) !== "ok") return;
+    if (!(await confirm(`Leave ${showName(chat.info.name)}? The log is kept.`, "Leave"))) return;
   }
   state.leave(chat.info.id);
 };
@@ -359,6 +362,75 @@ function ask(dialog) {
   return new Promise((resolve) => dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true }));
 }
 
+/** Asks something, where `action` is the button that agrees. */
+async function confirm(question, action) {
+  $("question").textContent = question;
+  $("confirm-ok").textContent = action;
+  return (await ask($("confirm"))) === "ok";
+}
+
+/** Neither the password nor what it showed stay in the page. */
+function clearSessions() {
+  $("sessions-password").value = "";
+  $("sessions-problem").textContent = "";
+  $("sessions-lists").hidden = $("log-out-others").hidden = $("log-out-all").hidden = true;
+  $("connected").replaceChildren();
+  $("visits").replaceChildren();
+}
+
+/** Sends a request with the password of the dialog. Returns the answer, or null after showing the problem. */
+async function askWithPassword(type) {
+  $("sessions-problem").textContent = "";
+  try {
+    return await connection.request({ type, password: $("sessions-password").value });
+  } catch (error) {
+    $("sessions-problem").textContent = error.message;
+    return null;
+  }
+}
+
+function fillVisits(list, visits, now) {
+  const items = visits.map((visit) => {
+    const [name, details] = describeVisit(visit, now);
+    const item = element("li");
+    item.append(element("div", "", name), element("div", "muted", details));
+    return item;
+  });
+  list.replaceChildren(...(items.length ? items : [element("li", "muted", "Nobody yet")]));
+}
+
+$("sessions").querySelector("form").onsubmit = async (event) => {
+  event.preventDefault();
+  const answer = await askWithPassword("sessions");
+  // It may have been closed meanwhile
+  if (!answer || !$("sessions").open) return;
+  fillVisits($("connected"), answer.connected, Date.now());
+  fillVisits($("visits"), answer.history, null);
+  $("sessions-lists").hidden = $("log-out-others").hidden = $("log-out-all").hidden = false;
+};
+$("log-out-others").onclick = async () => {
+  if (!$("sessions-password").reportValidity()) return;
+  if (!(await confirm("Log out all the other browsers? This one gets a new session, so a copy of its cookie stops working too.", "Log out others"))) return;
+  // Not by the WebSocket, which can't change the cookie
+  const problem = await post("login", { password: $("sessions-password").value, only: true });
+  $("sessions-problem").textContent = problem;
+  if (problem) return;
+  $("sessions").close();
+  state.note("The other browsers were logged out, and this one has a new session");
+  // With the new cookie, since the daemon is about to end this connection
+  connection.start();
+};
+$("log-out-all").onclick = async () => {
+  if (!$("sessions-password").reportValidity()) return;
+  if (!(await confirm("Log out all the browsers, this one too? The password will be needed to enter again.", "Log out all"))) return;
+  if (!(await askWithPassword("log_out_pages"))) return;
+  connection.stop();
+  localStorage.removeItem(CURRENT);
+  location.reload();
+};
+$("close-sessions").onclick = () => $("sessions").close();
+$("sessions").addEventListener("close", clearSessions);
+
 $("open-new").onclick = async () => {
   hideLists();
   $("target").value = "";
@@ -377,6 +449,10 @@ $("open-new").onclick = async () => {
 
 $("open-help").onclick = view.openHelp;
 $("help").addEventListener("close", async () => {
+  if ($("help").returnValue === "sessions") {
+    $("help").returnValue = "";
+    return view.openSessions();
+  }
   if ($("help").returnValue !== "logout") return;
   $("help").returnValue = "";
   // Only the daemon can end the session and erase its cookie

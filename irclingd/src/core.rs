@@ -326,6 +326,8 @@ impl Core {
     fn execute(&mut self, command: Command) -> Result<Response, Failure> {
         match command {
             Command::Hello { .. } => return Err((ErrorCode::Invalid, "Already greeted".to_string())),
+            // Answered before arriving here
+            Command::Sessions { .. } | Command::LogOutPages { .. } => return Err((ErrorCode::Invalid, "Not about IRC".to_string())),
             Command::Connect { network } => self.connect(&network)?,
             Command::Disconnect => {
                 self.store.set_meta("network", Some("")).map_err(internal)?;
