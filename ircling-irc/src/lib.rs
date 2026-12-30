@@ -823,7 +823,10 @@ impl Client {
 
         match &message {
             ServerMessage::Ping { token } => {
-                self.send_now(&format!("PONG :{token}"));
+                // Some servers would take what comes after a \r as another command
+                if check_text(token).is_ok() {
+                    self.send_now(&format!("PONG :{token}"));
+                }
                 return Affected::default();
             }
             ServerMessage::Cap { subcommand, params } => {
@@ -857,7 +860,9 @@ impl Client {
                     }
                     self.channels.insert(features.fold(channel), Channel::new(channel));
                     // The server sends the topic and the members by itself, but not the modes
-                    let _ = self.enqueue(format!("MODE {channel}"));
+                    if check_word(channel).is_ok() {
+                        let _ = self.enqueue(format!("MODE {channel}"));
+                    }
                 }
                 if let Some(channel) = self.channel_mut(channel) {
                     channel.add(&features, &who.nick);
@@ -1119,7 +1124,7 @@ impl Client {
             "PING" => args,
             _ => return,
         };
-        if self.queue.len() < MAX_QUEUE_FOR_CTCP && check_word(nick).is_ok() {
+        if self.queue.len() < MAX_QUEUE_FOR_CTCP && check_word(nick).is_ok() && check_text(answer).is_ok() {
             let _ = self.enqueue(format!("NOTICE {nick} :\x01{command} {answer}\x01"));
         }
     }

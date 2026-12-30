@@ -159,6 +159,11 @@ fn answers_ping_and_ctcp() {
     server.expect(&mut client, "PONG :before registration");
     server.send(":srv 001 me :Welcome\n:a!u@h PRIVMSG me :\x01PING 123\x01\n");
     server.expect(&mut client, "NOTICE a :\x01PING 123\x01");
+    // Nothing that could be another command is sent back
+    server.send("PING :1\rQUIT\nPING :1\0\n:a!u@h PRIVMSG me :\x01PING 1\rQUIT\x01\n:me!u@h JOIN :#a\rQUIT\n");
+    server.send("PING :2\n:a!u@h PRIVMSG me :\x01PING 3\x01\n");
+    server.expect(&mut client, "PONG :2");
+    server.expect(&mut client, "NOTICE a :\x01PING 3\x01");
 }
 
 #[test]
